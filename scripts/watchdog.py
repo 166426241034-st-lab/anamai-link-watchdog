@@ -19,28 +19,10 @@ TH_TZ = timezone(timedelta(hours=7))
 MAX_WORKERS = 5
 
 
-def crawl_download_menu(base_url: str):
-    print(f"กำลังดึงลิงก์เฉพาะเมนู '{TARGET_MENU_NAME}' จาก {base_url} ...", flush=True)
-    resp = requests.get(base_url, headers=HEADERS, timeout=(8, 15))
-    resp.raise_for_status()
-    resp.encoding = resp.apparent_encoding or "utf-8"
-
-    soup = BeautifulSoup(resp.text, "html.parser")
-
-    menu_container = None
-    for a in soup.find_all("a"):
-        if TARGET_MENU_NAME in a.get_text(" ", strip=True):
-            parent_li = a.find_parent("li")
-            if parent_li and len(parent_li.find_all("a", href=True)) > 3:
-                menu_container = parent_li
-                break
-
-    if not menu_container:
-        raise RuntimeError(f"ไม่พบโครงสร้างเมนูย่อยของ '{TARGET_MENU_NAME}' บนหน้าเว็บ")
-
+def _collect_valid_links(container, base_url: str, limit: int = 120):
     found = []
     seen = set()
-    for a in menu_container.find_all("a", href=True):
+    for a in container.find_all("a", href=True):
         raw_href = (a.get("href") or "").strip()
         if not raw_href or raw_href.startswith(("#", "javascript:", "mailto:", "tel:")):
             continue
@@ -57,7 +39,55 @@ def crawl_download_menu(base_url: str):
         name = text if text else (parsed.path or full_url)
         found.append({"name": name[:80], "url": full_url, "domain": parsed.hostname})
 
+        if len(found) >= limit:
+            break
     return found
+
+
+def crawl_download_menu(base_url: str):
+    print(f"กำลังดึงลิงก์เฉพาะเมนู '{TARGET_MENU_NAME}' จาก {base_url} ...", flush=True)
+    resp = requests.get(base_url, headers=HEADERS, timeout=(8, 15))
+    resp.raise_for_status()
+    resp.encoding = resp.apparent_encoding or "utf-8"
+
+    soup = BeautifulSoup(resp.text, "html.parser")
+
+    # ค้นหาโหนดที่ตรงกับ "ดาวน์โหลดเอกสาร" แล้วค่อยๆ ขยายดู container แม่ที่ครอบเมนูย่อย
+    candidates = []
+    for el in soup.find_all(["a", "button", "span", "div", "li"]):
+        txt = el.get_text(" ", strip=True)
+        if txt == TARGET_MENU_NAME or (
+            TARGET_MENU_NAME in txt and len(txt) <= len(TARGET_MENU_NAME) + 10
+        ):
+            candidates.append(el)
+
+    for el in candidates:
+        parent = el.parent
+        for _ in range(4):
+            if not parent:
+                break
+            links = _collect_valid_links(parent, base_url)
+            # เลือก container ที่ครอบกลุ่มเมนูย่อย (ไม่ใหญ่จนคลุมทั้งหน้าเว็บ)
+            if 4 <= len(links) <= 100:
+                return links
+            parent = parent.parent
+
+    # สำรอง: ถ้าไม่เจอโครงสร้างย่อย ให้คืนลิงก์ที่ชี้ตรงไปที่ 'ดาวน์โหลดเอกสาร' แทนเพื่อไม่ให้สคริปต์ล้ม
+    fallback = []
+    for a in soup.find_all("a", href=True):
+        if TARGET_MENU_NAME in a.get_text(" ", strip=True):
+            full_url = urljoin(base_url, a["href"]).split("#")[0].strip()
+            parsed = urlparse(full_url)
+            if parsed.scheme in ("http", "https") and parsed.hostname:
+                fallback.append(
+                    {
+                        "name": TARGET_MENU_NAME,
+                        "url": full_url,
+                        "domain": parsed.hostname,
+                    }
+                )
+                break
+    return fallback
 
 
 def check_url_status(url: str):
@@ -108,7 +138,7 @@ def send_morning_email(subject: str, body: str):
 def main():
     targets = crawl_download_menu(BASE_URL)
     total = len(targets)
-    print(f"พบเมนูย่อยใน '{TARGET_MENU_NAME}' ทั้งหมด {total} รายการ", flush=True)
+    print(f"พบลิงก์ใน '{TARGET_MENU_NAME}' ทั้งหมด {total} รายการ", flush=True)
 
     https_domains = sorted(
         {t["domain"] for t in targets if t["url"].startswith("https://") and t["domain"]}
@@ -175,24 +205,4 @@ def main():
     body_parts = [
         f"สรุปสถานะประจำวัน ({date_str} เวลา {time_str}) — เฉพาะเมนู '{TARGET_MENU_NAME}'",
         "=" * 60,
-        f"ตรวจสอบทั้งหมด: {total} รายการ | ปกติ: {ok_count} | พบปัญหา/ต้องเช็ก: {issue_count}",
-        "",
-    ]
-
-    if issue_lines:
-        body_parts.append(f"รายการที่ต้องตรวจสอบ ({len(issue_lines)} รายการ):")
-        body_parts.extend(issue_lines)
-        body_parts.append("")
-    else:
-        body_parts.append("ทุกรายการอยู่ในสถานะปกติ ไม่พบลิงก์เสียหรือ SSL ใกล้หมดอายุ")
-        body_parts.append("")
-
-    body_parts.append("รายละเอียดทั้งหมด:")
-    body_parts.extend(detail_lines)
-
-    send_morning_email(subject, "\n".join(body_parts))
-    print(f"เสร็จสมบูรณ์! ตรวจครบ {total} รายการ และส่งรายงานแล้ว", flush=True)
-
-
-if __name__ == "__main__":
-    main()
+        f"ตรวจสอบทั้งหมด: {total} รายการ | ปก
