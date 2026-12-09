@@ -211,4 +211,15 @@ def main():
         body_parts.extend(issue_lines)
         body_parts.append("")
     else:
-        body_parts.append("ทุกรายการอยู่ในสถานะปกติ ไม่พบลิงก์เสียหรือ SSL ใกล้หมด
+        body_parts.append("ทุกรายการอยู่ในสถานะปกติ ไม่พบลิงก์เสียหรือ SSL ใกล้หมดอายุ")
+        body_parts.append("")
+
+    body_parts.append("รายละเอียดทั้งหมด:")
+    body_parts.extend(detail_lines)
+
+    send_morning_email(subject, "\n".join(body_parts))
+    print(f"เสร็จสมบูรณ์! ตรวจครบ {total} รายการ และส่งรายงานแล้ว", flush=True)
+
+
+if __name__ == "__main__":
+    main()
