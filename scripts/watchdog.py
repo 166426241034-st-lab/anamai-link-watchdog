@@ -180,4 +180,4 @@ def main():
         "",
     ]
 
-    if issue_lines
+   if issue_lines:
