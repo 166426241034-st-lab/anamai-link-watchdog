@@ -27,7 +27,6 @@ def crawl_download_menu(base_url: str):
 
     soup = BeautifulSoup(resp.text, "html.parser")
 
-    # หาเมนูหลักชื่อ "ดาวน์โหลดเอกสาร" แล้วดึงเฉพาะลิงก์ย่อยทั้งหมดที่อยู่ข้างในเมนูนี้
     menu_container = None
     for a in soup.find_all("a"):
         if TARGET_MENU_NAME in a.get_text(" ", strip=True):
@@ -180,4 +179,20 @@ def main():
         "",
     ]
 
-   if issue_lines:
+    if issue_lines:
+        body_parts.append(f"รายการที่ต้องตรวจสอบ ({len(issue_lines)} รายการ):")
+        body_parts.extend(issue_lines)
+        body_parts.append("")
+    else:
+        body_parts.append("ทุกรายการอยู่ในสถานะปกติ ไม่พบลิงก์เสียหรือ SSL ใกล้หมดอายุ")
+        body_parts.append("")
+
+    body_parts.append("รายละเอียดทั้งหมด:")
+    body_parts.extend(detail_lines)
+
+    send_morning_email(subject, "\n".join(body_parts))
+    print(f"เสร็จสมบูรณ์! ตรวจครบ {total} รายการ และส่งรายงานแล้ว", flush=True)
+
+
+if __name__ == "__main__":
+    main()
