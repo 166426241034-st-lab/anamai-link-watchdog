@@ -1,5 +1,4 @@
 import csv
-import io
 import os
 import smtplib
 import socket
@@ -10,20 +9,17 @@ from email.mime.text import MIMEText
 import requests
 
 
-def load_targets_from_sheet(sheet_id: str, sheet_name: str):
-    url = f"https://docs.google.com/spreadsheets/d/{sheet_id}/gviz/tq?tqx=out:csv&sheet={sheet_name}"
-    resp = requests.get(url, timeout=20)
-    resp.raise_for_status()
-
-    reader = csv.DictReader(io.StringIO(resp.text))
-    targets = []
-    for row in reader:
-        name = (row.get("Name") or row.get("name") or "").strip()
-        target_url = (row.get("Url") or row.get("url") or "").strip()
-        domain = (row.get("Domain") or row.get("domain") or "").strip()
-        if name and target_url:
-            targets.append({"name": name, "url": target_url, "domain": domain})
-    return targets
+def load_targets_from_csv(csv_path: str = "targets.csv"):
+    with open(csv_path, mode="r", encoding="utf-8-sig", newline="") as f:
+        reader = csv.DictReader(f)
+        targets = []
+        for row in reader:
+            name = (row.get("Name") or row.get("name") or "").strip()
+            target_url = (row.get("Url") or row.get("url") or "").strip()
+            domain = (row.get("Domain") or row.get("domain") or "").strip()
+            if name and target_url:
+                targets.append({"name": name, "url": target_url, "domain": domain})
+        return targets
 
 
 def check_url_status(url: str):
@@ -74,10 +70,7 @@ def send_morning_email(subject: str, body: str):
 
 
 def main():
-    sheet_id = os.environ["SHEET_ID"]
-    sheet_name = os.environ.get("SHEET_NAME", "ชีต1")
-
-    targets = load_targets_from_sheet(sheet_id, sheet_name)
+    targets = load_targets_from_csv("targets.csv")
     now_th = datetime.now(timezone.utc).astimezone()
     date_str = now_th.strftime("%Y-%m-%d")
 
