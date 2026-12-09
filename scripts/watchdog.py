@@ -52,7 +52,6 @@ def crawl_download_menu(base_url: str):
 
     soup = BeautifulSoup(resp.text, "html.parser")
 
-    # ค้นหาโหนดที่ตรงกับ "ดาวน์โหลดเอกสาร" แล้วค่อยๆ ขยายดู container แม่ที่ครอบเมนูย่อย
     candidates = []
     for el in soup.find_all(["a", "button", "span", "div", "li"]):
         txt = el.get_text(" ", strip=True)
@@ -67,12 +66,10 @@ def crawl_download_menu(base_url: str):
             if not parent:
                 break
             links = _collect_valid_links(parent, base_url)
-            # เลือก container ที่ครอบกลุ่มเมนูย่อย (ไม่ใหญ่จนคลุมทั้งหน้าเว็บ)
             if 4 <= len(links) <= 100:
                 return links
             parent = parent.parent
 
-    # สำรอง: ถ้าไม่เจอโครงสร้างย่อย ให้คืนลิงก์ที่ชี้ตรงไปที่ 'ดาวน์โหลดเอกสาร' แทนเพื่อไม่ให้สคริปต์ล้ม
     fallback = []
     for a in soup.find_all("a", href=True):
         if TARGET_MENU_NAME in a.get_text(" ", strip=True):
@@ -205,4 +202,13 @@ def main():
     body_parts = [
         f"สรุปสถานะประจำวัน ({date_str} เวลา {time_str}) — เฉพาะเมนู '{TARGET_MENU_NAME}'",
         "=" * 60,
-        f"ตรวจสอบทั้งหมด: {total} รายการ | ปก
+        f"ตรวจสอบทั้งหมด: {total} รายการ | ปกติ: {ok_count} | พบปัญหา/ต้องเช็ก: {issue_count}",
+        "",
+    ]
+
+    if issue_lines:
+        body_parts.append(f"รายการที่ต้องตรวจสอบ ({len(issue_lines)} รายการ):")
+        body_parts.extend(issue_lines)
+        body_parts.append("")
+    else:
+        body_parts.append("ทุกรายการอยู่ในสถานะปกติ ไม่พบลิงก์เสียหรือ SSL ใกล้หมด
