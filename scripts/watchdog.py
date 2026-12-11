@@ -1273,12 +1273,133 @@ def check_ssl_days_left(domain: str):
 
 def summarize_speed(avg_sec):
     if avg_sec is None:
-        return "ไม่สามารถวัดได้", "#64748b", "ไม่มีข้อมูลความเร็ว"
+        return "ไม่สามารถวัดได้", "#64748b", "ไม่มีข้อมูลความเร็ว", 1
     if avg_sec < 1.5:
-        return "ตอบสนองเร็วมาก", "#008253", f"เฉลี่ย {avg_sec:.2f} วินาที"
+        return "ตอบสนองเร็วมาก", "#00f5b8", f"เฉลี่ย {avg_sec:.2f} วินาที", 4
     if avg_sec < 3.5:
-        return "ตอบสนองปกติ", "#0284c7", f"เฉลี่ย {avg_sec:.2f} วินาที"
-    return "โหลดค่อนข้างช้า", "#d97706", f"เฉลี่ย {avg_sec:.2f} วินาที"
+        return "ตอบสนองปกติ", "#38bdf8", f"เฉลี่ย {avg_sec:.2f} วินาที", 3
+    return "โหลดค่อนข้างช้า", "#fbbf24", f"เฉลี่ย {avg_sec:.2f} วินาที", 2
+
+
+def build_hud_gauge_panel(
+    health_pct: float,
+    all_good: bool,
+    deep_badge_text: str,
+    total_ok: int,
+    total_checked: int,
+):
+    """สร้างมาตรวัดวงแหวน HUD + หลอดเปอร์เซ็นต์แบบขีดตั้งแนวตั้ง (รองรับ Gmail 100%)"""
+    if all_good:
+        accent_color = "#00f5b8"
+        ring_mid_color = "#34d399"
+        inactive_seg = "#0b3630"
+        status_code = "OPTIMAL // 100%"
+    elif health_pct >= 80:
+        accent_color = "#fde047"
+        ring_mid_color = "#facc15"
+        inactive_seg = "#332e12"
+        status_code = "ACTIVE // CHECK"
+    else:
+        accent_color = "#fb7185"
+        ring_mid_color = "#f43f5e"
+        inactive_seg = "#3b151e"
+        status_code = "ALERT // CRITICAL"
+
+    total_segments = 24
+    active_segments = int(round((health_pct / 100.0) * total_segments))
+    if health_pct > 0 and active_segments < 1:
+        active_segments = 1
+    if all_good:
+        active_segments = total_segments
+
+    segment_cells = []
+    for i in range(total_segments):
+        is_lit = i < active_segments
+        seg_bg = accent_color if is_lit else inactive_seg
+        pad_right = "2px" if i < total_segments - 1 else "0"
+        segment_cells.append(
+            f'<td style="padding-right:{pad_right};">'
+            f'<div style="height:20px; background-color:{seg_bg}; border-radius:2px; font-size:1px; line-height:20px;">&nbsp;</div>'
+            f"</td>"
+        )
+
+    return f"""
+      <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="margin-top:16px; background:#031816; border:1.5px solid #0e4f44; border-radius:16px;">
+        <tr>
+          <td style="padding:16px;">
+            <table role="presentation" width="100%" cellspacing="0" cellpadding="0">
+              <tr>
+                <!-- LEFT: CONCENTRIC HUD CIRCULAR GAUGE -->
+                <td width="104" valign="middle" align="center" style="padding-right:14px;">
+                  <table role="presentation" cellspacing="0" cellpadding="0" style="width:96px; height:96px; border-radius:50%; border:3px solid {accent_color}; background:#042420;">
+                    <tr>
+                      <td align="center" valign="middle" style="padding:4px;">
+                        <table role="presentation" cellspacing="0" cellpadding="0" style="width:82px; height:82px; border-radius:50%; border:2px dashed {ring_mid_color}; background:#021513;">
+                          <tr>
+                            <td align="center" valign="middle" style="padding:3px;">
+                              <table role="presentation" cellspacing="0" cellpadding="0" style="width:68px; height:68px; border-radius:50%; border:1.5px solid #115e52; background:#031c19;">
+                                <tr>
+                                  <td align="center" valign="middle">
+                                    <div style="font-family:Consolas,'Courier New',monospace; font-size:17px; font-weight:700; color:{accent_color}; line-height:1.1;">
+                                      {health_pct}%
+                                    </div>
+                                    <div style="font-family:Consolas,'Courier New',monospace; font-size:8px; font-weight:700; color:#6ee7b7; letter-spacing:1px; margin-top:2px;">
+                                      HEALTH
+                                    </div>
+                                  </td>
+                                </tr>
+                              </table>
+                            </td>
+                          </tr>
+                        </table>
+                      </td>
+                    </tr>
+                  </table>
+                </td>
+
+                <!-- RIGHT: HUD BRACKET + SEGMENTED BLOCK BAR -->
+                <td valign="middle">
+                  <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="margin-bottom:6px;">
+                    <tr>
+                      <td style="font-size:12.5px; font-weight:700; color:#e2fdf5;">
+                        ความพร้อมใช้งานรวม <span style="color:#6ee7b7; font-weight:400;">({total_ok}/{total_checked})</span>
+                      </td>
+                      <td align="right" style="font-family:Consolas,'Courier New',monospace; font-size:11px; font-weight:700; color:{accent_color}; letter-spacing:1.5px;">
+                        ///////
+                      </td>
+                    </tr>
+                  </table>
+
+                  <!-- HUD FRAME AROUND VERTICAL BLOCKS -->
+                  <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background:#021210; border:1.5px solid {accent_color}; border-radius:9px;">
+                    <tr>
+                      <td style="padding:7px 8px;">
+                        <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="table-layout:fixed;">
+                          <tr>
+                            {''.join(segment_cells)}
+                          </tr>
+                        </table>
+                      </td>
+                    </tr>
+                  </table>
+
+                  <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="margin-top:7px;">
+                    <tr>
+                      <td style="font-size:11px; color:#86efac; line-height:1.4;">
+                        {html.escape(deep_badge_text)}
+                      </td>
+                      <td align="right" valign="top" style="padding-left:8px; white-space:nowrap; font-family:Consolas,'Courier New',monospace; font-size:10px; font-weight:700; color:{accent_color};">
+                        {status_code}
+                      </td>
+                    </tr>
+                  </table>
+                </td>
+              </tr>
+            </table>
+          </td>
+        </tr>
+      </table>
+    """
 
 
 def build_email_html(
@@ -1300,53 +1421,78 @@ def build_email_html(
     issue_count = len(issue_items)
     all_good = issue_count == 0
     health_pct = round((total_ok / total_checked) * 100, 1) if total_checked > 0 else 0.0
-    bar_width = int(round(health_pct))
-    if health_pct > 0 and bar_width < 4:
-        bar_width = 4
 
-    # ธีมขาว-เขียว กรมอนามัย (Department of Health Theme)
+    # สถานะหัวรายงานสไตล์ Cyber-Emerald
     if all_good:
-        pill_bg = "#e6f7ef"
-        pill_border = "#a7f3d0"
-        pill_text_color = "#065f46"
-        pill_dot = "#059669"
+        pill_bg = "#052e26"
+        pill_border = "#00f5b8"
+        pill_text_color = "#00f5b8"
+        pill_dot = "#00f5b8"
         pill_text = "สถานะปกติทั้งหมด"
-        bar_fill = "#6ee7b7"
-        pct_color = "#ffffff"
     else:
-        pill_bg = "#fef2f2"
-        pill_border = "#fecaca"
-        pill_text_color = "#b91c1c"
-        pill_dot = "#dc2626"
+        pill_bg = "#351018"
+        pill_border = "#fb7185"
+        pill_text_color = "#fda4af"
+        pill_dot = "#fb7185"
         pill_text = f"ต้องตรวจสอบ {issue_count} จุด"
-        bar_fill = "#fde047" if health_pct >= 80 else "#fca5a5"
-        pct_color = "#fef9c3" if health_pct >= 80 else "#fecaca"
 
-    speed_label, speed_dot, speed_sub = summarize_speed(avg_sec)
+    speed_label, speed_dot, speed_sub, signal_level = summarize_speed(avg_sec)
+
+    # สร้างขีดสัญญาณความเร็ว 4 ระดับ
+    signal_bars = []
+    bar_heights = (6, 10, 14, 18)
+    for lvl_idx, h_px in enumerate(bar_heights, start=1):
+        bar_c = speed_dot if lvl_idx <= signal_level else "#133d36"
+        signal_bars.append(
+            f'<td valign="bottom" style="padding-left:2px;">'
+            f'<div style="width:4px; height:{h_px}px; background:{bar_c}; border-radius:1px; font-size:1px; line-height:{h_px}px;">&nbsp;</div>'
+            f"</td>"
+        )
+    signal_widget = f'<table role="presentation" cellspacing="0" cellpadding="0"><tr>{"".join(signal_bars)}</tr></table>'
 
     if min_ssl_days is None:
         ssl_label = "ไม่มีข้อมูล HTTPS"
-        ssl_dot = "#64748b"
+        ssl_dot = "#94a3b8"
         ssl_sub = "ไม่พบลิงก์ HTTPS"
     elif min_ssl_days <= 30:
         ssl_label = "ใกล้หมดอายุ"
-        ssl_dot = "#d97706"
+        ssl_dot = "#fbbf24"
         ssl_sub = f"เหลือ {min_ssl_days} วัน • ควรต่ออายุ"
     else:
         ssl_label = "ปลอดภัยปกติ"
-        ssl_dot = "#008253"
+        ssl_dot = "#00f5b8"
         ssl_sub = f"ใช้งานได้อีก {min_ssl_days} วัน"
 
     logo_cell_html = ""
     if logo_src:
         safe_logo_src = html.escape(logo_src, quote=True)
-        logo_td_width = LOGO_SIZE_PX + 16
+        logo_td_width = LOGO_SIZE_PX + 18
         logo_cell_html = f"""
           <td width="{logo_td_width}" valign="middle" style="padding-right:16px;">
-            <img src="{safe_logo_src}" alt="" width="{LOGO_SIZE_PX}" height="{LOGO_SIZE_PX}"
-                 style="display:block; width:{LOGO_SIZE_PX}px; height:{LOGO_SIZE_PX}px; object-fit:cover; border-radius:50%; border:2.5px solid #a7f3d0; background:#ffffff;" />
+            <table role="presentation" cellspacing="0" cellpadding="0" style="border-radius:50%; border:2.5px solid #00f5b8; background:#03221e; padding:3px;">
+              <tr>
+                <td>
+                  <img src="{safe_logo_src}" alt="" width="{LOGO_SIZE_PX}" height="{LOGO_SIZE_PX}"
+                       style="display:block; width:{LOGO_SIZE_PX}px; height:{LOGO_SIZE_PX}px; object-fit:cover; border-radius:50%; background:#ffffff;" />
+                </td>
+              </tr>
+            </table>
           </td>
         """
+
+    deep_badge_text = (
+        f"เปิดตรวจโครงสร้าง PDF แล้ว {pdf_deep_count} ไฟล์"
+        if HAS_PYPDF
+        else "ตรวจหัวไฟล์และขนาดไฟล์ทั้งหมด"
+    )
+
+    hud_gauge_html = build_hud_gauge_panel(
+        health_pct=health_pct,
+        all_good=all_good,
+        deep_badge_text=deep_badge_text,
+        total_ok=total_ok,
+        total_checked=total_checked,
+    )
 
     if issue_items:
         shown_issues = issue_items[:MAX_ISSUES_IN_EMAIL]
@@ -1354,9 +1500,10 @@ def build_email_html(
         cards = []
         for idx, item in enumerate(shown_issues, start=1):
             is_file = item["item_type"] == "file"
-            type_badge_bg = "#e6f7ef" if is_file else "#e0f2fe"
-            type_badge_color = "#006b42" if is_file else "#0369a1"
-            type_label = "ไฟล์เอกสาร" if is_file else "หน้าเว็บ"
+            type_badge_bg = "#06372e" if is_file else "#0c2d48"
+            type_badge_border = "#10b981" if is_file else "#38bdf8"
+            type_badge_color = "#6ee7b7" if is_file else "#7dd3fc"
+            type_label = "FILE // ไฟล์เอกสาร" if is_file else "PAGE // หน้าเว็บ"
 
             safe_tag = html.escape(fix_thai_typos(item["tag"]))
             safe_name = html.escape(fix_thai_typos(item["name"]))
@@ -1371,69 +1518,69 @@ def build_email_html(
             loc_rows = []
             if menu_clean and menu_clean != source_clean:
                 loc_rows.append(
-                    f"<div><strong style='color:#064e3b;'>หมวดเมนู:</strong> {html.escape(menu_clean)}</div>"
+                    f"<div><strong style='color:#00f5b8;'>หมวดเมนู:</strong> {html.escape(menu_clean)}</div>"
                 )
             if source_clean:
                 loc_rows.append(
-                    f"<div><strong style='color:#064e3b;'>อยู่ในหน้าเว็บ:</strong> {html.escape(source_clean)}</div>"
+                    f"<div><strong style='color:#00f5b8;'>อยู่ในหน้าเว็บ:</strong> {html.escape(source_clean)}</div>"
                 )
             if item.get("position_text"):
                 pos_extra = (
-                    f" &bull; รหัส/ชื่อไฟล์ท้ายลิงก์: <code>{html.escape(item['file_ref'])}</code>"
+                    f" &bull; รหัส/ชื่อไฟล์ท้ายลิงก์: <code style='color:#67e8f9; background:#082f36; padding:1px 5px; border-radius:4px;'>{html.escape(item['file_ref'])}</code>"
                     if item.get("file_ref")
                     else ""
                 )
                 loc_rows.append(
-                    f"<div><strong style='color:#064e3b;'>ตำแหน่งในหน้า:</strong> {html.escape(item['position_text'])}{pos_extra}</div>"
+                    f"<div><strong style='color:#00f5b8;'>ตำแหน่งในหน้า:</strong> {html.escape(item['position_text'])}{pos_extra}</div>"
                 )
             elif item.get("file_ref") and is_file:
                 loc_rows.append(
-                    f"<div><strong style='color:#064e3b;'>รหัส/ชื่อไฟล์:</strong> <code>{html.escape(item['file_ref'])}</code></div>"
+                    f"<div><strong style='color:#00f5b8;'>รหัส/ชื่อไฟล์:</strong> <code style='color:#67e8f9; background:#082f36; padding:1px 5px; border-radius:4px;'>{html.escape(item['file_ref'])}</code></div>"
                 )
             loc_rows.append(
-                f"<div style='margin-top:4px; font-size:11px; color:#64748b; word-break:break-all;'><strong style='color:#334155;'>ลิงก์:</strong> {safe_url_text}</div>"
+                f"<div style='margin-top:5px; font-family:Consolas,\"Courier New\",monospace; font-size:11px; color:#94a3b8; word-break:break-all;'><strong style='color:#cbd5e1;'>URL:</strong> {safe_url_text}</div>"
             )
 
             location_box_html = f"""
-              <div style="background:#f6fbf8; border:1px solid #d9efe3; border-radius:10px; padding:10px 12px; font-size:12.5px; color:#334155; line-height:1.65; margin-bottom:11px;">
+              <div style="background:#041715; border:1px solid #13463e; border-radius:10px; padding:10px 12px; font-size:12.5px; color:#cbd5e1; line-height:1.65; margin-bottom:11px;">
                 {''.join(loc_rows)}
               </div>
             """
 
             buttons_html = f"""
-              <a href="{safe_url}" target="_blank" style="display:inline-block; background:#007a4d; color:#ffffff; text-decoration:none; font-size:13px; font-weight:600; padding:8px 15px; border-radius:9px; margin-right:8px; margin-bottom:6px;">
+              <a href="{safe_url}" target="_blank" style="display:inline-block; background:#00c896; color:#021a16; text-decoration:none; font-size:13px; font-weight:700; padding:8px 15px; border-radius:8px; margin-right:8px; margin-bottom:6px;">
                 {"ทดสอบลิงก์ไฟล์" if is_file else "เปิดตรวจหน้าเว็บ"} &#8594;
               </a>
             """
             if is_file and item.get("source_page_url"):
                 safe_src_url = html.escape(item["source_page_url"], quote=True)
                 buttons_html += f"""
-                  <a href="{safe_src_url}" target="_blank" style="display:inline-block; background:#ffffff; border:1px solid #a7d7bf; color:#006b42; text-decoration:none; font-size:13px; font-weight:600; padding:7px 14px; border-radius:9px; margin-bottom:6px;">
+                  <a href="{safe_src_url}" target="_blank" style="display:inline-block; background:#062320; border:1px solid #1e6b5c; color:#6ee7b7; text-decoration:none; font-size:13px; font-weight:600; padding:7px 14px; border-radius:8px; margin-bottom:6px;">
                     เปิดหน้าเว็บที่เก็บไฟล์ &#8599;
                   </a>
                 """
 
             cards.append(
                 f"""
-                <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background:#ffffff; border:1px solid #e2e8f0; border-left:4px solid #dc2626; border-radius:14px; margin-bottom:14px;">
+                <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background:#0a221f; border:1px solid #184a42; border-left:4px solid #fb7185; border-radius:14px; margin-bottom:14px;">
                   <tr>
                     <td style="padding:16px 18px;">
-                      <div style="margin-bottom:8px;">
-                        <span style="display:inline-block; background:{type_badge_bg}; color:{type_badge_color}; font-size:11px; font-weight:700; padding:3px 9px; border-radius:999px; margin-right:6px;">
+                      <div style="margin-bottom:9px;">
+                        <span style="display:inline-block; background:{type_badge_bg}; border:1px solid {type_badge_border}; color:{type_badge_color}; font-family:Consolas,'Courier New',monospace; font-size:10.5px; font-weight:700; padding:3px 9px; border-radius:6px; margin-right:6px;">
                           {type_label}
                         </span>
-                        <span style="display:inline-block; background:#fee2e2; color:#b91c1c; font-size:11px; font-weight:700; padding:3px 10px; border-radius:999px;">
+                        <span style="display:inline-block; background:#38121b; border:1px solid #fb7185; color:#fda4af; font-size:11px; font-weight:700; padding:3px 10px; border-radius:6px;">
                           &#9679; {safe_tag}
                         </span>
                       </div>
-                      <div style="font-size:15px; font-weight:700; color:#0f172a; line-height:1.45; margin-bottom:9px;">
+                      <div style="font-size:15px; font-weight:700; color:#f8fafc; line-height:1.45; margin-bottom:10px;">
                         {idx}. {safe_name}
                       </div>
                       {location_box_html}
-                      <div style="font-size:13.5px; color:#334155; line-height:1.55; margin-bottom:10px;">
-                        <strong style="color:#b91c1c;">อาการที่พบ:</strong> {safe_reason}
+                      <div style="font-size:13.5px; color:#e2e8f0; line-height:1.55; margin-bottom:10px;">
+                        <strong style="color:#fda4af;">อาการที่พบ:</strong> {safe_reason}
                       </div>
-                      <div style="background:#fffbeb; border:1px solid #fde68a; border-radius:10px; padding:9px 12px; font-size:12.5px; color:#78350f; line-height:1.5; margin-bottom:13px;">
+                      <div style="background:#261f0d; border:1px solid #785a14; border-radius:9px; padding:9px 12px; font-size:12.5px; color:#fde68a; line-height:1.5; margin-bottom:13px;">
                         <strong>วิธีตรวจสอบต่อ:</strong> {safe_tip}
                       </div>
                       <div>{buttons_html}</div>
@@ -1446,7 +1593,7 @@ def build_email_html(
         extra_note = ""
         if hidden_count > 0:
             extra_note = f"""
-              <div style="background:#fffbeb; border:1px solid #fde68a; border-radius:10px; padding:11px 14px; font-size:13px; color:#92400e; margin-bottom:14px;">
+              <div style="background:#261f0d; border:1px solid #785a14; border-radius:10px; padding:11px 14px; font-size:13px; color:#fde68a; margin-bottom:14px;">
                 ยังมีรายการที่ต้องตรวจสอบอีก <strong>{hidden_count} รายการ</strong> (ดูรายชื่อครบทั้งหมดได้ที่หน้า GitHub Actions Log)
               </div>
             """
@@ -1455,11 +1602,11 @@ def build_email_html(
             <div style="margin-top:24px;">
               <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="margin-bottom:12px;">
                 <tr>
-                  <td style="font-size:15px; font-weight:700; color:#064e3b;">
-                    รายการที่ควรตรวจสอบ (เรียงตามความสำคัญ)
+                  <td style="font-size:15px; font-weight:700; color:#e2fdf5;">
+                    <span style="color:#00f5b8; font-family:Consolas,'Courier New',monospace;">//</span> รายการที่ควรตรวจสอบ (เรียงตามความสำคัญ)
                   </td>
                   <td align="right">
-                    <span style="display:inline-block; background:#fef2f2; color:#b91c1c; border:1px solid #fecaca; font-size:12px; font-weight:700; padding:3px 10px; border-radius:999px;">
+                    <span style="display:inline-block; background:#38121b; color:#fda4af; border:1px solid #fb7185; font-size:12px; font-weight:700; padding:3px 10px; border-radius:6px;">
                       {issue_count} รายการ
                     </span>
                   </td>
@@ -1471,16 +1618,19 @@ def build_email_html(
         """
     else:
         issue_section_html = f"""
-            <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="margin-top:22px; background:#f0fdf7; border:1px solid #a7f3d0; border-radius:16px;">
+            <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="margin-top:22px; background:#052923; border:1.5px solid #00f5b8; border-radius:16px;">
               <tr>
                 <td align="center" style="padding:26px 20px;">
-                  <div style="width:46px; height:46px; line-height:46px; border-radius:999px; background:#008253; color:#ffffff; font-size:22px; font-weight:700; text-align:center; margin:0 auto 12px auto;">
+                  <div style="width:48px; height:48px; line-height:48px; border-radius:50%; background:#00f5b8; color:#021c18; font-size:24px; font-weight:700; text-align:center; margin:0 auto 12px auto;">
                     &#10003;
                   </div>
-                  <div style="font-size:17px; font-weight:700; color:#065f46; margin-bottom:6px;">
+                  <div style="font-family:Consolas,'Courier New',monospace; font-size:11px; font-weight:700; color:#00f5b8; letter-spacing:1.5px; margin-bottom:4px;">
+                    ALL SYSTEMS OPERATIONAL
+                  </div>
+                  <div style="font-size:17px; font-weight:700; color:#f8fafc; margin-bottom:6px;">
                     หน้าเว็บและไฟล์เอกสารทั้งหมดพร้อมใช้งาน 100%
                   </div>
-                  <div style="font-size:14px; color:#047857; line-height:1.5;">
+                  <div style="font-size:13.5px; color:#a7f3d0; line-height:1.5;">
                     ตรวจลึกครบ {total_pages} หน้าเว็บ และ {total_files} ไฟล์เอกสาร ไม่พบไฟล์เสีย ไฟล์ว่าง หรือลิงก์ขัดข้องครับ
                   </div>
                 </td>
@@ -1491,25 +1641,20 @@ def build_email_html(
     normal_note_html = ""
     if total_ok > 0 and issue_count > 0:
         normal_note_html = f"""
-            <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="margin-top:6px; background:#f0fdf7; border:1px solid #a7f3d0; border-radius:12px;">
+            <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="margin-top:6px; background:#052923; border:1px solid #136858; border-radius:12px;">
               <tr>
-                <td style="padding:13px 16px; font-size:14px; color:#065f46;">
-                  <span style="display:inline-block; width:20px; height:20px; line-height:20px; text-align:center; border-radius:999px; background:#008253; color:#ffffff; font-size:12px; font-weight:700; margin-right:8px; vertical-align:middle;">&#10003;</span>
-                  <span style="vertical-align:middle;">หน้าเว็บอีก <strong>{ok_pages} หน้า</strong> และไฟล์เอกสารอีก <strong>{ok_files} ไฟล์</strong> เปิดใช้งานได้ตามปกติทั้งหมด</span>
+                <td style="padding:13px 16px; font-size:13.5px; color:#a7f3d0;">
+                  <span style="display:inline-block; width:20px; height:20px; line-height:20px; text-align:center; border-radius:50%; background:#00f5b8; color:#021a16; font-size:12px; font-weight:700; margin-right:8px; vertical-align:middle;">&#10003;</span>
+                  <span style="vertical-align:middle;">หน้าเว็บอีก <strong style="color:#ffffff;">{ok_pages} หน้า</strong> และไฟล์เอกสารอีก <strong style="color:#ffffff;">{ok_files} ไฟล์</strong> เปิดใช้งานได้ตามปกติทั้งหมด</span>
                 </td>
               </tr>
             </table>
         """
 
-    deep_badge_text = (
-        f"เปิดตรวจโครงสร้างไฟล์ PDF แล้ว {pdf_deep_count} ไฟล์ (รองรับเอกสาร 1 หน้า/ไฟล์ล็อกสิทธิ์)"
-        if HAS_PYPDF
-        else "ตรวจหัวไฟล์และขนาดไฟล์ทั้งหมด (เพิ่ม pypdf เพื่อเปิดตรวจโครงสร้าง PDF)"
-    )
-
-    issue_num_color = "#dc2626" if issue_count > 0 else "#008253"
-    issue_card_bg = "#fef2f2" if issue_count > 0 else "#f6fbf8"
-    issue_card_border = "#fecaca" if issue_count > 0 else "#d1fae5"
+    issue_num_color = "#fb7185" if issue_count > 0 else "#00f5b8"
+    issue_card_bg = "#240e15" if issue_count > 0 else "#0a221f"
+    issue_card_border = "#881337" if issue_count > 0 else "#184a42"
+    issue_top_bar = "#fb7185" if issue_count > 0 else "#00f5b8"
     safe_base_url = html.escape(BASE_URL, quote=True)
 
     return f"""<!DOCTYPE html>
@@ -1518,34 +1663,34 @@ def build_email_html(
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
 </head>
-<body style="margin:0; padding:0; background-color:#edf5f0; font-family:Tahoma,'Segoe UI','Leelawadee UI',Arial,sans-serif; color:#0f172a;">
-  <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background-color:#edf5f0; padding:24px 12px;">
+<body style="margin:0; padding:0; background-color:#030d0c; font-family:Tahoma,'Segoe UI','Leelawadee UI',Arial,sans-serif; color:#f8fafc;">
+  <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background-color:#030d0c; padding:24px 12px;">
     <tr>
       <td align="center">
-        <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width:640px; background:#ffffff; border-radius:20px; overflow:hidden; border:1px solid #cce7d8;">
+        <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width:650px; background:#071715; border-radius:20px; overflow:hidden; border:1.5px solid #134e44;">
 
-          <!-- TOP ANAMAI GREEN ACCENT BAR -->
+          <!-- TOP NEON CYBER ACCENT BAR -->
           <tr>
-            <td style="background-color:#007a4d; background-image:linear-gradient(90deg, #006640 0%, #008f5a 65%, #34d399 100%); height:7px; line-height:7px; font-size:1px;">
+            <td style="background-color:#00f5b8; background-image:linear-gradient(90deg, #059669 0%, #00f5b8 50%, #38bdf8 100%); height:6px; line-height:6px; font-size:1px;">
               &nbsp;
             </td>
           </tr>
 
-          <!-- WHITE OFFICIAL HEADER WITH LARGE TOP-LEFT LOGO -->
+          <!-- COMMAND CENTER HEADER -->
           <tr>
-            <td style="background:#ffffff; padding:22px 26px 18px 26px; border-bottom:1px solid #e2f1e8;">
+            <td style="background-color:#051d1a; background-image:linear-gradient(180deg, #072723 0%, #051816 100%); padding:22px 24px 20px 24px; border-bottom:1px solid #134e44;">
               <table role="presentation" width="100%" cellspacing="0" cellpadding="0">
                 <tr>
                   {logo_cell_html}
                   <td valign="middle">
-                    <div style="font-size:12px; font-weight:700; color:#007a4d;">
-                      กองแผนงาน กรมอนามัย &bull; กระทรวงสาธารณสุข
+                    <div style="font-family:Consolas,'Courier New',monospace; font-size:11px; font-weight:700; color:#00f5b8; letter-spacing:0.6px;">
+                      // DEPT. OF HEALTH &bull; กองแผนงาน กรมอนามัย
                     </div>
-                    <div style="font-size:20px; font-weight:700; color:#0f172a; line-height:1.35; margin-top:2px;">
+                    <div style="font-size:20px; font-weight:700; color:#ffffff; line-height:1.35; margin-top:3px;">
                       รายงานตรวจเว็บและไฟล์เอกสาร
                     </div>
                     <div style="margin-top:8px;">
-                      <span style="display:inline-block; background:{pill_bg}; border:1px solid {pill_border}; color:{pill_text_color}; font-size:12px; font-weight:700; padding:4px 12px; border-radius:999px;">
+                      <span style="display:inline-block; background:{pill_bg}; border:1px solid {pill_border}; color:{pill_text_color}; font-size:12px; font-weight:700; padding:4px 12px; border-radius:6px;">
                         <span style="color:{pill_dot};">&#9679;</span>&nbsp;{pill_text}
                       </span>
                     </div>
@@ -1553,75 +1698,62 @@ def build_email_html(
                 </tr>
               </table>
 
-              <div style="font-size:13px; color:#475569; margin-top:14px; line-height:1.6;">
-                เมนู: <strong style="color:#065f46;">{html.escape(menu_display)}</strong> (เจาะลึก 3 ชั้น) &bull; {html.escape(date_th)} เวลา {html.escape(time_th)}
-              </div>
-
-              <!-- ANAMAI GREEN HEALTH SCORE BANNER -->
-              <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="margin-top:16px; background-color:#007a4d; background-image:linear-gradient(135deg, #006640 0%, #008253 58%, #059669 100%); border-radius:15px;">
+              <!-- TELEMETRY METADATA BAR -->
+              <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="margin-top:14px; background:#031210; border:1px solid #11433b; border-radius:9px;">
                 <tr>
-                  <td style="padding:16px 18px; color:#ffffff;">
-                    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="margin-bottom:10px;">
-                      <tr>
-                        <td style="font-size:13px; color:#e6f7ef; font-weight:600;">
-                          ความพร้อมใช้งานรวม (หน้าเว็บ + ไฟล์เอกสาร)
-                        </td>
-                        <td align="right" style="font-size:22px; font-weight:700; color:{pct_color};">
-                          {health_pct}%
-                        </td>
-                      </tr>
-                    </table>
-                    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background:rgba(255,255,255,0.22); border-radius:999px; overflow:hidden;">
-                      <tr>
-                        <td width="{bar_width}%" style="background:{bar_fill}; height:8px; line-height:8px; font-size:1px; border-radius:999px;">&nbsp;</td>
-                        <td width="{100 - bar_width}%" style="height:8px; line-height:8px; font-size:1px;">&nbsp;</td>
-                      </tr>
-                    </table>
-                    <div style="font-size:11.5px; color:#d1fae5; margin-top:9px;">
-                      {html.escape(deep_badge_text)}
-                    </div>
+                  <td style="padding:8px 12px; font-size:12.5px; color:#cbd5e1; line-height:1.5;">
+                    <span style="font-family:Consolas,'Courier New',monospace; color:#00f5b8; font-weight:700;">TARGET:</span>
+                    เมนู <strong style="color:#ffffff;">{html.escape(menu_display)}</strong> (เจาะลึก 3 ชั้น)
+                    &nbsp;&bull;&nbsp;
+                    <span style="color:#6ee7b7;">{html.escape(date_th)} เวลา {html.escape(time_th)}</span>
                   </td>
                 </tr>
               </table>
+
+              <!-- HUD GAUGE + SEGMENTED PROGRESS BAR -->
+              {hud_gauge_html}
             </td>
           </tr>
 
-          <!-- MAIN CONTENT -->
+          <!-- MAIN DASHBOARD BODY -->
           <tr>
-            <td style="padding:22px 26px 26px 26px; background:#ffffff;">
+            <td style="padding:22px 24px 26px 24px; background:#071715;">
 
-              <!-- BENTO KPI CARDS -->
+              <!-- FUTURISTIC BENTO KPI CARDS -->
               <table role="presentation" width="100%" cellspacing="0" cellpadding="0">
                 <tr>
                   <td width="33.33%" style="padding-right:6px;">
-                    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background:#f6fbf8; border:1px solid #d5ecdf; border-radius:14px;">
+                    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background:#0a221f; border:1px solid #184a42; border-top:3px solid #38bdf8; border-radius:12px;">
                       <tr>
-                        <td align="center" style="padding:15px 8px;">
-                          <div style="font-size:12px; font-weight:600; color:#047857; margin-bottom:4px;">หน้าเว็บที่ตรวจ</div>
-                          <div style="font-size:24px; font-weight:700; color:#064e3b; line-height:1.1;">{ok_pages}/{total_pages}</div>
-                          <div style="font-size:11px; color:#64748b; margin-top:4px;">ปกติ / ทั้งหมด</div>
+                        <td align="center" style="padding:14px 8px;">
+                          <div style="font-family:Consolas,'Courier New',monospace; font-size:9.5px; color:#38bdf8; letter-spacing:1px; margin-bottom:3px;">NODE // PAGES</div>
+                          <div style="font-size:12px; font-weight:600; color:#cbd5e1; margin-bottom:5px;">หน้าเว็บที่ตรวจ</div>
+                          <div style="font-family:Consolas,'Courier New',monospace; font-size:24px; font-weight:700; color:#ffffff; line-height:1.1;">{ok_pages}/{total_pages}</div>
+                          <div style="font-size:11px; color:#7dd3fc; margin-top:4px;">ปกติ / ทั้งหมด</div>
                         </td>
                       </tr>
                     </table>
                   </td>
                   <td width="33.33%" style="padding:0 3px;">
-                    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background:#ecfdf5; border:1px solid #a7f3d0; border-radius:14px;">
+                    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background:#0a221f; border:1px solid #184a42; border-top:3px solid #00f5b8; border-radius:12px;">
                       <tr>
-                        <td align="center" style="padding:15px 8px;">
-                          <div style="font-size:12px; font-weight:600; color:#007a4d; margin-bottom:4px;">ไฟล์เอกสารย่อย</div>
-                          <div style="font-size:24px; font-weight:700; color:#007a4d; line-height:1.1;">{ok_files}/{total_files}</div>
-                          <div style="font-size:11px; color:#059669; margin-top:4px;">เปิดได้ / ทั้งหมด</div>
+                        <td align="center" style="padding:14px 8px;">
+                          <div style="font-family:Consolas,'Courier New',monospace; font-size:9.5px; color:#00f5b8; letter-spacing:1px; margin-bottom:3px;">DATA // FILES</div>
+                          <div style="font-size:12px; font-weight:600; color:#cbd5e1; margin-bottom:5px;">ไฟล์เอกสารย่อย</div>
+                          <div style="font-family:Consolas,'Courier New',monospace; font-size:24px; font-weight:700; color:#00f5b8; line-height:1.1;">{ok_files}/{total_files}</div>
+                          <div style="font-size:11px; color:#6ee7b7; margin-top:4px;">เปิดได้ / ทั้งหมด</div>
                         </td>
                       </tr>
                     </table>
                   </td>
                   <td width="33.33%" style="padding-left:6px;">
-                    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background:{issue_card_bg}; border:1px solid {issue_card_border}; border-radius:14px;">
+                    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background:{issue_card_bg}; border:1px solid {issue_card_border}; border-top:3px solid {issue_top_bar}; border-radius:12px;">
                       <tr>
-                        <td align="center" style="padding:15px 8px;">
-                          <div style="font-size:12px; font-weight:600; color:{issue_num_color}; margin-bottom:4px;">ต้องตรวจสอบ</div>
-                          <div style="font-size:24px; font-weight:700; color:{issue_num_color}; line-height:1.1;">{issue_count}</div>
-                          <div style="font-size:11px; color:{issue_num_color}; opacity:0.85; margin-top:4px;">{"ควรเช็กด่วน" if issue_count > 0 else "ไม่พบจุดเสีย"}</div>
+                        <td align="center" style="padding:14px 8px;">
+                          <div style="font-family:Consolas,'Courier New',monospace; font-size:9.5px; color:{issue_num_color}; letter-spacing:1px; margin-bottom:3px;">SCAN // ALERTS</div>
+                          <div style="font-size:12px; font-weight:600; color:#cbd5e1; margin-bottom:5px;">ต้องตรวจสอบ</div>
+                          <div style="font-family:Consolas,'Courier New',monospace; font-size:24px; font-weight:700; color:{issue_num_color}; line-height:1.1;">{issue_count}</div>
+                          <div style="font-size:11px; color:{issue_num_color}; margin-top:4px;">{"ควรเช็กด่วน" if issue_count > 0 else "ไม่พบจุดเสีย"}</div>
                         </td>
                       </tr>
                     </table>
@@ -1633,33 +1765,42 @@ def build_email_html(
               <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="margin-top:12px;">
                 <tr>
                   <td width="50%" style="padding-right:6px;">
-                    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background:#ffffff; border:1px solid #d5ecdf; border-radius:14px;">
+                    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background:#0a221f; border:1px solid #184a42; border-radius:12px;">
                       <tr>
                         <td style="padding:13px 14px;">
-                          <div style="font-size:11px; font-weight:700; color:#047857; margin-bottom:4px;">
-                            ความเร็วการตอบสนอง
-                          </div>
-                          <div style="font-size:14px; font-weight:700; color:#0f172a;">
-                            <span style="color:{speed_dot};">&#9679;</span>&nbsp;{html.escape(speed_label)}
-                          </div>
-                          <div style="font-size:12px; color:#64748b; margin-top:2px;">
-                            {html.escape(speed_sub)}
-                          </div>
+                          <table role="presentation" width="100%" cellspacing="0" cellpadding="0">
+                            <tr>
+                              <td>
+                                <div style="font-family:Consolas,'Courier New',monospace; font-size:10px; font-weight:700; color:#00f5b8; letter-spacing:0.8px; margin-bottom:3px;">
+                                  LATENCY // ความเร็ว
+                                </div>
+                                <div style="font-size:14px; font-weight:700; color:#ffffff;">
+                                  <span style="color:{speed_dot};">&#9679;</span>&nbsp;{html.escape(speed_label)}
+                                </div>
+                                <div style="font-size:12px; color:#94a3b8; margin-top:2px;">
+                                  {html.escape(speed_sub)}
+                                </div>
+                              </td>
+                              <td align="right" valign="bottom">
+                                {signal_widget}
+                              </td>
+                            </tr>
+                          </table>
                         </td>
                       </tr>
                     </table>
                   </td>
                   <td width="50%" style="padding-left:6px;">
-                    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background:#ffffff; border:1px solid #d5ecdf; border-radius:14px;">
+                    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background:#0a221f; border:1px solid #184a42; border-radius:12px;">
                       <tr>
                         <td style="padding:13px 14px;">
-                          <div style="font-size:11px; font-weight:700; color:#047857; margin-bottom:4px;">
-                            ความปลอดภัย (HTTPS)
+                          <div style="font-family:Consolas,'Courier New',monospace; font-size:10px; font-weight:700; color:#00f5b8; letter-spacing:0.8px; margin-bottom:3px;">
+                            SECURITY // HTTPS SSL
                           </div>
-                          <div style="font-size:14px; font-weight:700; color:#0f172a;">
+                          <div style="font-size:14px; font-weight:700; color:#ffffff;">
                             <span style="color:{ssl_dot};">&#9679;</span>&nbsp;{html.escape(ssl_label)}
                           </div>
-                          <div style="font-size:12px; color:#64748b; margin-top:2px;">
+                          <div style="font-size:12px; color:#94a3b8; margin-top:2px;">
                             {html.escape(ssl_sub)}
                           </div>
                         </td>
@@ -1674,14 +1815,14 @@ def build_email_html(
             </td>
           </tr>
 
-          <!-- FOOTER -->
+          <!-- COMMAND FOOTER -->
           <tr>
-            <td style="background:#f6fbf8; border-top:1px solid #d5ecdf; padding:18px 26px; text-align:center;">
-              <a href="{safe_base_url}" target="_blank" style="display:inline-block; background:#ffffff; border:1px solid #a7d7bf; color:#006b42; text-decoration:none; font-size:12px; font-weight:600; padding:7px 15px; border-radius:8px; margin-bottom:10px;">
+            <td style="background:#041210; border-top:1px solid #134e44; padding:18px 24px; text-align:center;">
+              <a href="{safe_base_url}" target="_blank" style="display:inline-block; background:#072723; border:1px solid #00f5b8; color:#00f5b8; text-decoration:none; font-size:12px; font-weight:700; padding:8px 16px; border-radius:8px; margin-bottom:10px;">
                 เปิดหน้าหลักเว็บไซต์กองแผนงาน กรมอนามัย &#8599;
               </a>
-              <div style="font-size:12px; color:#64748b; line-height:1.6;">
-                ระบบตรวจเอกสารอัตโนมัติ &bull; กองแผนงาน กรมอนามัย (planning.anamai.moph.go.th)
+              <div style="font-family:Consolas,'Courier New',monospace; font-size:11px; color:#64748b; line-height:1.6;">
+                AUTOMATED WATCHDOG SYSTEM &bull; กองแผนงาน กรมอนามัย (planning.anamai.moph.go.th)
               </div>
             </td>
           </tr>
