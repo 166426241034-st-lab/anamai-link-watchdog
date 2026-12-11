@@ -45,7 +45,7 @@ CUSTOM_LOGO_URL = "https://i.postimg.cc/Njp510Cj/Gemini-Generated-Image-eu6fm9eu
 # ขนาดโลโก้ในหัวรายงาน (พิกเซล)
 LOGO_SIZE_PX = 84
 
-# เปิด/ปิดเอฟเฟกต์มาตรวัด HUD ขยับได้ (.gif)
+# เปิด/ปิดเอฟเฟกต์เคลื่อนไหวในอีเมล (.gif)
 ENABLE_ANIMATED_HUD_GIF = True
 
 # ลิงก์สำรองกรณีเว้นว่าง CUSTOM_LOGO_URL
@@ -1319,6 +1319,26 @@ def summarize_speed(avg_sec):
     return "โหลดค่อนข้างช้า", "#d97706", f"เฉลี่ย {avg_sec:.2f} วินาที", 2
 
 
+def _lerp_color(c1, c2, t: float):
+    t = max(0.0, min(1.0, t))
+    return (
+        int(round(c1[0] + (c2[0] - c1[0]) * t)),
+        int(round(c1[1] + (c2[1] - c1[1]) * t)),
+        int(round(c1[2] + (c2[2] - c1[2]) * t)),
+    )
+
+
+def _quantize_clean(img, colors: int = 128):
+    """แปลงเป็นโหมด Palette แบบคมชัดไร้จุดแตก (No Dither)"""
+    method = getattr(getattr(Image, "Quantize", None), "FASTOCTREE", 2)
+    dither = getattr(getattr(Image, "Dither", None), "NONE", 0)
+    return img.quantize(colors=colors, method=method, dither=dither)
+
+
+def _resample_lanczos():
+    return getattr(getattr(Image, "Resampling", None), "LANCZOS", Image.LANCZOS)
+
+
 def _load_hud_font(size: int, bold: bool = True):
     if not HAS_PIL:
         return None
@@ -1348,6 +1368,196 @@ def _load_hud_font(size: int, bold: bool = True):
         return ImageFont.load_default()
 
 
+def _draw_hud_corner_brackets(
+    draw,
+    x1: int,
+    y1: int,
+    x2: int,
+    y2: int,
+    arm: int,
+    width: int,
+    colors: tuple,
+    dot_r: int = 0,
+):
+    """วาดมุมฉาก HUD ทั้ง 4 มุม (TL, TR, BL, BR) พร้อมจุดแสงเน้นมุม"""
+    c_tl, c_tr, c_bl, c_br = colors
+    # มุมซ้ายบน
+    draw.line([(x1, y1 + arm), (x1, y1), (x1 + arm, y1)], fill=c_tl, width=width, joint="curve")
+    # มุมขวาบน
+    draw.line([(x2 - arm, y1), (x2, y1), (x2, y1 + arm)], fill=c_tr, width=width, joint="curve")
+    # มุมซ้ายล่าง
+    draw.line([(x1, y2 - arm), (x1, y2), (x1 + arm, y2)], fill=c_bl, width=width, joint="curve")
+    # มุมขวาล่าง
+    draw.line([(x2 - arm, y2), (x2, y2), (x2, y2 - arm)], fill=c_br, width=width, joint="curve")
+
+    if dot_r > 0:
+        for (px, py, col) in (
+            (x1, y1, c_tl),
+            (x2, y1, c_tr),
+            (x1, y2, c_bl),
+            (x2, y2, c_br),
+        ):
+            draw.ellipse([px - dot_r, py - dot_r, px + dot_r, py + dot_r], fill=col)
+
+
+def generate_top_beam_gif(all_good: bool):
+    """สร้างแถบแสงสแกนสีเขียวกรมอนามัยวิ่งผ่านขอบบนสุดของอีเมล (.gif น้ำหนักเบา)"""
+    if not (HAS_PIL and ENABLE_ANIMATED_HUD_GIF):
+        return None
+    try:
+        W, H = 650, 8
+        c_left = (0, 107, 66)
+        c_mid = (0, 153, 99)
+        c_right = (52, 211, 153)
+        beam_peak = (209, 250, 229) if all_good else (254, 243, 199)
+
+        base_row = []
+        for x in range(W):
+            u = x / float(W - 1)
+            if u < 0.55:
+                col = _lerp_color(c_left, c_mid, u / 0.55)
+            else:
+                col = _lerp_color(c_mid, c_right, (u - 0.55) / 0.45)
+            base_row.append(col)
+
+        frames = []
+        n_frames = 18
+        for fi in range(n_frames):
+            img = Image.new("RGB", (W, H), c_mid)
+            draw = ImageDraw.Draw(img)
+            center_x = -80 + (W + 160) * (fi / float(n_frames - 1))
+            beam_half = 85.0
+            for x in range(W):
+                dist = abs(x - center_x)
+                col = base_row[x]
+                if dist < beam_half:
+                    glow = math.cos((dist / beam_half) * (math.pi / 2.0)) ** 2
+                    col = _lerp_color(col, beam_peak, glow * 0.85)
+                draw.line([(x, 0), (x, H - 1)], fill=col)
+            frames.append(_quantize_clean(img, colors=64))
+
+        out = io.BytesIO()
+        frames[0].save(
+            out,
+            format="GIF",
+            save_all=True,
+            append_images=frames[1:],
+            duration=[80] * (n_frames - 1) + [900],
+            loop=0,
+            optimize=True,
+        )
+        return out.getvalue()
+    except Exception as e:
+        print(f"สร้าง Top Beam GIF ไม่สำเร็จ: {e}", flush=True)
+        return None
+
+
+def generate_alert_header_gif(issue_count: int):
+    """สร้างแถบหัวข้อเน้นจุดเสียเคลื่อนไหว (มุมฉากแดงกระพริบ + จุดเรดาร์ + เส้นสแกน)"""
+    if not (HAS_PIL and ENABLE_ANIMATED_HUD_GIF and issue_count > 0):
+        return None
+    try:
+        W, H = 590, 48
+        S = 2
+        OUT_W, OUT_H = int(round(W * 1.25)), int(round(H * 1.25))
+
+        bg_soft = (255, 245, 246)
+        border_soft = (254, 205, 211)
+        crimson = (225, 29, 72)
+        crimson_hi = (251, 113, 133)
+        crimson_deep = (159, 18, 57)
+        white = (255, 255, 255)
+
+        font_main = _load_hud_font(12 * S, bold=True)
+        font_badge = _load_hud_font(10 * S, bold=True)
+
+        frames = []
+        n_frames = 14
+        for fi in range(n_frames):
+            img = Image.new("RGB", (W * S, H * S), white)
+            draw = ImageDraw.Draw(img)
+
+            phase = (fi / float(n_frames)) * 2.0 * math.pi
+            pulse = 0.5 + 0.5 * math.sin(phase)
+
+            # พื้นหลังโค้งมนโทนสว่างแดงอ่อน
+            draw.rounded_rectangle(
+                [2 * S, 2 * S, (W - 2) * S, (H - 2) * S],
+                radius=12 * S,
+                fill=bg_soft,
+                outline=_lerp_color(border_soft, crimson_hi, pulse * 0.45),
+                width=int(1.5 * S),
+            )
+
+            # เอฟเฟกต์มุมฉากกระพริบ 4 มุม
+            c_on = _lerp_color(crimson_hi, crimson, pulse)
+            c_off = _lerp_color(border_soft, crimson_hi, 1.0 - pulse)
+            _draw_hud_corner_brackets(
+                draw,
+                9 * S,
+                8 * S,
+                (W - 9) * S,
+                (H - 8) * S,
+                arm=11 * S,
+                width=2 * S,
+                colors=(c_on, c_off, c_off, c_on),
+                dot_r=int(1.8 * S),
+            )
+
+            # เส้นแสงสแกนวิ่งด้านล่าง
+            scan_x = int((28 + (W - 140) * (fi / float(n_frames - 1))) * S)
+            draw.rounded_rectangle(
+                [scan_x, (H - 4) * S, scan_x + 84 * S, (H - 2) * S],
+                radius=1 * S,
+                fill=_lerp_color(crimson_hi, crimson, 0.7),
+            )
+
+            # จุดเรดาร์เตือนภัยกระพริบด้านซ้าย
+            rx, ry = 32 * S, (H // 2) * S
+            halo_r = int((6 + 5 * pulse) * S)
+            halo_col = _lerp_color(crimson_hi, bg_soft, pulse * 0.75)
+            draw.ellipse([rx - halo_r, ry - halo_r, rx + halo_r, ry + halo_r], outline=halo_col, width=2 * S)
+            draw.ellipse([rx - 5 * S, ry - 5 * S, rx + 5 * S, ry + 5 * S], fill=crimson)
+
+            # ข้อความเน้นความสำคัญ
+            title_txt = "PRIORITY INSPECTION REQUIRED"
+            draw.text((52 * S, ry), title_txt, fill=crimson_deep, font=font_main, anchor="lm")
+
+            # ป้ายจำนวนรายการมุมขวา (คำนวณขนาดอัตโนมัติไม่มีตกขอบ)
+            badge_txt = f"{issue_count} ALERTS" if issue_count > 1 else "1 ALERT"
+            tb = draw.textbbox((0, 0), badge_txt, font=font_badge)
+            bw = (tb[2] - tb[0]) + 26 * S
+            bx2 = (W - 22) * S
+            bx1 = bx2 - bw
+            badge_bg = _lerp_color(white, (254, 226, 226), pulse * 0.55)
+            draw.rounded_rectangle(
+                [bx1, ry - 12 * S, bx2, ry + 12 * S],
+                radius=12 * S,
+                fill=badge_bg,
+                outline=c_on,
+                width=int(1.6 * S),
+            )
+            draw.text(((bx1 + bx2) // 2, ry), badge_txt, fill=crimson_deep, font=font_badge, anchor="mm")
+
+            out_img = img.resize((OUT_W, OUT_H), resample=_resample_lanczos())
+            frames.append(_quantize_clean(out_img, colors=96))
+
+        out = io.BytesIO()
+        frames[0].save(
+            out,
+            format="GIF",
+            save_all=True,
+            append_images=frames[1:],
+            duration=[95] * n_frames,
+            loop=0,
+            optimize=True,
+        )
+        return out.getvalue()
+    except Exception as e:
+        print(f"สร้าง Alert Banner GIF ไม่สำเร็จ: {e}", flush=True)
+        return None
+
+
 def generate_animated_hud_gif(
     health_pct: float,
     all_good: bool,
@@ -1355,42 +1565,55 @@ def generate_animated_hud_gif(
     total_checked: int,
     pdf_deep_count: int,
 ):
-    """สร้างภาพ Animated GIF มาตรวัดวงแหวน HUD + หลอด % ขยับได้ (โทนโปร่งขาว-เขียวกรมอนามัย)"""
+    """สร้างภาพ Animated HUD Gauge ระดับ Retina (วาด 2x แล้วย่อคมกริบ) วงกลมโปร่งชัด + เอฟเฟกต์มุมและขอบ"""
     if not (HAS_PIL and ENABLE_ANIMATED_HUD_GIF):
         return None
 
     try:
-        W, H = 590, 128
+        W, H = 590, 170
+        S = 2  # วาดที่ความละเอียด 2x (1180x340) เพื่อความคมชัดสูง
+        OUT_W, OUT_H = int(round(W * 1.28)), int(round(H * 1.28))  # 755x218 (Retina-sharp ใน Gmail)
+
         bg_panel = (247, 252, 249)
-        border_panel = (204, 233, 219)
+        border_panel = (198, 231, 215)
         white = (255, 255, 255)
         slate_dark = (15, 23, 42)
-        slate_muted = (100, 116, 139)
+        slate_muted = (92, 108, 128)
+        track_soft = (224, 241, 232)
 
         if all_good:
             accent = (0, 143, 90)
             accent_hi = (52, 211, 153)
-            ring_bg = (236, 253, 245)
-            inactive_seg = (228, 242, 235)
+            accent_bright = (167, 243, 208)
+            ring_bg = (234, 252, 244)
+            inactive_seg = (226, 241, 233)
             chip_bg = (230, 247, 239)
+            chip_border = (110, 231, 183)
             chip_fg = (0, 107, 66)
             status_label = "NORMAL 100%"
+            attention_pulse = False
         elif health_pct >= 80:
-            accent = (0, 153, 99)
+            accent = (0, 148, 96)
             accent_hi = (52, 211, 153)
+            accent_bright = (167, 243, 208)
             ring_bg = (236, 253, 245)
-            inactive_seg = (254, 205, 211)
+            inactive_seg = (253, 208, 214)
             chip_bg = (255, 251, 235)
+            chip_border = (245, 158, 11)
             chip_fg = (180, 83, 9)
             status_label = "CHECK REQUIRED"
+            attention_pulse = True
         else:
             accent = (225, 29, 72)
             accent_hi = (251, 113, 133)
+            accent_bright = (254, 205, 211)
             ring_bg = (255, 241, 242)
-            inactive_seg = (255, 228, 230)
+            inactive_seg = (255, 224, 229)
             chip_bg = (254, 242, 242)
+            chip_border = (244, 63, 94)
             chip_fg = (190, 18, 60)
             status_label = "ACTION NEEDED"
+            attention_pulse = True
 
         total_segments = 24
         target_segments = int(round((health_pct / 100.0) * total_segments))
@@ -1401,160 +1624,293 @@ def generate_animated_hud_gif(
         elif target_segments >= total_segments:
             target_segments = total_segments - 1
 
-        font_pct = _load_hud_font(18, bold=True)
-        font_sub = _load_hud_font(9, bold=True)
-        font_title = _load_hud_font(12, bold=True)
-        font_chip = _load_hud_font(10, bold=True)
+        # โหลดฟอนต์ขนาด 2x เพื่อความคมชัดสูงสุด
+        font_pct = _load_hud_font(22 * S, bold=True)
+        font_health = _load_hud_font(9 * S, bold=True)
+        font_title = _load_hud_font(12 * S, bold=True)
+        font_sub = _load_hud_font(10 * S, bold=True)
+        font_chip = _load_hud_font(10 * S, bold=True)
 
         frames = []
         durations = []
-        build_steps = 12
-        idle_steps = 6
+        build_steps = 11
+        idle_steps = 9
         total_frames = build_steps + idle_steps
 
-        cx, cy = 66, 64
+        cx, cy = 88 * S, 85 * S
 
         for f_idx in range(total_frames):
-            img = Image.new("RGB", (W, H), white)
+            img = Image.new("RGB", (W * S, H * S), white)
             draw = ImageDraw.Draw(img)
 
-            # กรอบพื้นหลังโค้งมนโทนโปร่ง
+            # กรอบพื้นหลังหลักโทนโปร่งขาว-เขียว
             draw.rounded_rectangle(
-                [1, 1, W - 2, H - 2],
-                radius=16,
+                [2 * S, 2 * S, (W - 2) * S, (H - 2) * S],
+                radius=18 * S,
                 fill=bg_panel,
                 outline=border_panel,
-                width=2,
+                width=int(1.6 * S),
+            )
+
+            # --- เอฟเฟกต์เส้นแสงวิ่งตามขอบบนและขอบล่าง ---
+            edge_prog = f_idx / float(total_frames - 1)
+            top_beam_x = int((26 + (W - 140) * edge_prog) * S)
+            bot_beam_x = int((W - 114 - (W - 140) * edge_prog) * S)
+            draw.rounded_rectangle(
+                [top_beam_x, 2 * S, top_beam_x + 88 * S, 4 * S],
+                radius=1 * S,
+                fill=accent_hi,
+            )
+            draw.rounded_rectangle(
+                [bot_beam_x, (H - 4) * S, bot_beam_x + 88 * S, (H - 2) * S],
+                radius=1 * S,
+                fill=accent_hi,
+            )
+
+            # --- เอฟเฟกต์มุมฉาก HUD ทั้ง 4 มุม (กระพริบไล่วนตามเข็มนาฬิกา) ---
+            phase = (f_idx / float(total_frames)) * 2.0 * math.pi
+            corner_colors = []
+            for c_i in range(4):
+                w_val = 0.5 + 0.5 * math.sin(phase - c_i * (math.pi / 2.0))
+                corner_colors.append(_lerp_color(border_panel, accent, 0.35 + 0.65 * w_val))
+            _draw_hud_corner_brackets(
+                draw,
+                10 * S,
+                10 * S,
+                (W - 10) * S,
+                (H - 10) * S,
+                arm=15 * S,
+                width=int(2.4 * S),
+                colors=tuple(corner_colors),
+                dot_r=int(2.2 * S),
             )
 
             # คำนวณค่าความคืบหน้าของเฟรมนี้
             if f_idx < build_steps:
                 t = (f_idx + 1) / float(build_steps)
-                eased = 1.0 - ((1.0 - t) ** 2)
+                eased = 1.0 - ((1.0 - t) ** 2.2)
                 cur_pct = round(health_pct * eased, 1)
                 cur_segs = int(round(target_segments * eased))
             else:
                 cur_pct = health_pct
                 cur_segs = target_segments
 
-            # --- ฝั่งซ้าย: วงแหวน HUD ซ้อน 2 ชั้น ---
-            draw.ellipse([cx - 46, cy - 46, cx + 46, cy + 46], fill=ring_bg, outline=accent, width=3)
+            # --- ฝั่งซ้าย: วงกลมมาตรวัดกว้างโปร่ง คมกริบ ไม่คับแคบ ---
+            r_outer = 61 * S
+            r_dash = 52 * S
+            r_core = 45 * S  # เส้นผ่านศูนย์กลางแกนในกว้างถึง 90px (180px ที่ 2x)
 
-            # วงแหวนประหมุนตามเฟรม
-            rot_offset = f_idx * 15
+            # พื้นหลังวงกลมชั้นนอก + รางวงแหวน
+            draw.ellipse(
+                [cx - r_outer, cy - r_outer, cx + r_outer, cy + r_outer],
+                fill=ring_bg,
+                outline=track_soft,
+                width=int(6 * S),
+            )
+
+            # เส้น Progress Arc สีเข้มกวาดตามเปอร์เซ็นต์จริง (เริ่มที่ 12 นาฬิกา = -90 องศา)
+            sweep_deg = max(4.0, 360.0 * (cur_pct / 100.0))
+            if sweep_deg >= 359.5:
+                draw.ellipse(
+                    [cx - r_outer, cy - r_outer, cx + r_outer, cy + r_outer],
+                    outline=accent,
+                    width=int(6 * S),
+                )
+            else:
+                draw.arc(
+                    [cx - r_outer, cy - r_outer, cx + r_outer, cy + r_outer],
+                    start=-90,
+                    end=-90 + sweep_deg,
+                    fill=accent,
+                    width=int(6 * S),
+                )
+
+            # วงแหวนประเรดาร์หมุนรอบแกนใน
+            rot_offset = f_idx * 14
             for deg in range(0, 360, 30):
                 start_a = deg + rot_offset
-                end_a = start_a + 16
+                end_a = start_a + 15
                 draw.arc(
-                    [cx - 39, cy - 39, cx + 39, cy + 39],
+                    [cx - r_dash, cy - r_dash, cx + r_dash, cy + r_dash],
                     start=start_a,
                     end=end_a,
                     fill=accent_hi,
-                    width=2,
+                    width=int(2.2 * S),
                 )
 
-            draw.ellipse([cx - 33, cy - 33, cx + 33, cy + 33], fill=white, outline=border_panel, width=1)
+            # จุดแสงสแกนเนอร์วิ่งตามขอบวงแหวน
+            if f_idx < build_steps:
+                orb_deg = -90.0 + sweep_deg
+            else:
+                orb_deg = -90.0 + ((f_idx - build_steps) / float(idle_steps)) * 360.0
+            orb_rad = math.radians(orb_deg)
+            orb_r = r_outer - int(3 * S)
+            ox = cx + int(round(math.cos(orb_rad) * orb_r))
+            oy = cy + int(round(math.sin(orb_rad) * orb_r))
+            draw.ellipse([ox - 5 * S, oy - 5 * S, ox + 5 * S, oy + 5 * S], fill=accent_bright)
+            draw.ellipse([ox - 3 * S, oy - 3 * S, ox + 3 * S, oy + 3 * S], fill=accent)
 
-            pct_str = f"{cur_pct:.1f}%"
-            draw.text((cx, cy - 7), pct_str, fill=accent, font=font_pct, anchor="mm")
-            draw.text((cx, cy + 12), "HEALTH", fill=slate_muted, font=font_sub, anchor="mm")
+            # แกนวงกลมสีขาวกว้างโปร่ง
+            draw.ellipse(
+                [cx - r_core, cy - r_core, cx + r_core, cy + r_core],
+                fill=white,
+                outline=border_panel,
+                width=int(1.2 * S),
+            )
 
-            # --- ฝั่งขวา: หัวข้อ + หลอดสเกลแนวตั้ง 24 ช่อง ---
-            rx1, rx2 = 130, W - 18
-            top_y = 22
+            # ตัวเลข % คมชัด + เส้นคั่นบาง + คำว่า HEALTH
+            pct_str = "100%" if (all_good and cur_pct >= 99.95) else f"{cur_pct:.1f}%"
+            draw.text((cx, cy - 8 * S), pct_str, fill=accent, font=font_pct, anchor="mm")
+            draw.line(
+                [(cx - 18 * S, cy + 10 * S), (cx + 18 * S, cy + 10 * S)],
+                fill=border_panel,
+                width=int(1.2 * S),
+            )
+            draw.text((cx, cy + 21 * S), "HEALTH", fill=slate_muted, font=font_health, anchor="mm")
 
+            # --- ฝั่งขวา: หัวข้อ + หลอดสเกลแนวตั้ง 24 ช่อง + แถบสถานะ ---
+            rx1, rx2 = 168 * S, 562 * S
+            top_y = 35 * S
+
+            lbl_main = "SYSTEM READINESS"
+            draw.text((rx1, top_y), lbl_main, fill=slate_dark, font=font_title, anchor="lm")
+            lbl_box = draw.textbbox((rx1, top_y), lbl_main, font=font_title, anchor="lm")
             draw.text(
-                (rx1, top_y),
-                f"SYSTEM READINESS  ({total_ok}/{total_checked})",
-                fill=slate_dark,
+                (lbl_box[2] + 8 * S, top_y),
+                f"({total_ok}/{total_checked})",
+                fill=accent,
                 font=font_title,
                 anchor="lm",
             )
 
-            # ขีดเฉียง /////// เคลื่อนไหว
-            slash_chars = ["/", "/", "/", "/", "/", "/", "/"]
-            active_slash = f_idx % len(slash_chars)
-            for s_i in range(len(slash_chars)):
-                sx = rx2 - (len(slash_chars) - s_i) * 8
-                s_col = accent if s_i == active_slash else accent_hi
+            # ขีดเฉียง /////// มีคลื่นแสงวิ่งผ่าน
+            n_slash = 7
+            active_slash = f_idx % n_slash
+            for s_i in range(n_slash):
+                sx = rx2 - (n_slash - 1 - s_i) * 9 * S - 4 * S
+                dist_s = abs(s_i - active_slash)
+                if dist_s == 0:
+                    s_col = accent
+                elif dist_s == 1:
+                    s_col = accent_hi
+                else:
+                    s_col = border_panel
                 draw.text((sx, top_y), "/", fill=s_col, font=font_title, anchor="mm")
 
-            # กรอบหลอด HUD
-            bar_top = 38
-            bar_bot = 74
+            # กรอบหลอด HUD + แท่งสเกล 24 ช่อง
+            bar_top = 56 * S
+            bar_bot = 98 * S
             draw.rounded_rectangle(
                 [rx1, bar_top, rx2, bar_bot],
-                radius=9,
+                radius=10 * S,
                 fill=white,
                 outline=accent_hi if all_good else border_panel,
-                width=2,
+                width=int(1.8 * S),
             )
 
-            inner_x1 = rx1 + 8
-            inner_x2 = rx2 - 8
-            gap = 3
+            # เขี้ยวเน้นกรอบซ้าย-ขวาของหลอด HUD
+            mid_bar_y = (bar_top + bar_bot) // 2
+            draw.rectangle([rx1 - 2 * S, mid_bar_y - 7 * S, rx1 + 1 * S, mid_bar_y + 7 * S], fill=accent)
+            draw.rectangle([rx2 - 1 * S, mid_bar_y - 7 * S, rx2 + 2 * S, mid_bar_y + 7 * S], fill=accent)
+
+            inner_x1 = rx1 + 9 * S
+            inner_x2 = rx2 - 9 * S
+            gap = 3.5 * S
             seg_w = (inner_x2 - inner_x1 - (gap * (total_segments - 1))) / float(total_segments)
 
-            shimmer_pos = (f_idx - build_steps) * 4 if f_idx >= build_steps else -10
+            # แสงกวาด Shimmer วิ่งผ่านหลอดเมื่อนับครบแล้ว
+            shimmer_pos = ((f_idx - build_steps) * 3.4) if f_idx >= build_steps else -10.0
 
             for s_idx in range(total_segments):
                 sx1 = int(round(inner_x1 + s_idx * (seg_w + gap)))
                 sx2 = int(round(sx1 + seg_w))
                 if s_idx < cur_segs:
-                    if abs(s_idx - shimmer_pos) <= 1:
-                        s_color = accent_hi
+                    dist_sh = abs(s_idx - shimmer_pos)
+                    if dist_sh <= 1.8:
+                        glow_t = 1.0 - (dist_sh / 1.8)
+                        s_color = _lerp_color(accent, accent_bright, glow_t * 0.85)
                     else:
                         s_color = accent
                 else:
                     s_color = inactive_seg
 
                 draw.rounded_rectangle(
-                    [sx1, bar_top + 7, sx2, bar_bot - 7],
-                    radius=2,
+                    [sx1, bar_top + 8 * S, sx2, bar_bot - 8 * S],
+                    radius=int(2.5 * S),
                     fill=s_color,
                 )
 
-            # แถวล่าง: จุดไฟ Pulse + ข้อความสถานะ
-            bot_y = 96
-            pulse_on = (f_idx % 2 == 0)
-            dot_col = accent if pulse_on else accent_hi
-            dot_r = 4 if pulse_on else 3
-            draw.ellipse([rx1 + 4 - dot_r, bot_y - dot_r, rx1 + 4 + dot_r, bot_y + dot_r], fill=dot_col)
+            # --- แถวล่าง: จุดเรดาร์ Pulse + ข้อมูลสแกน + ป้ายสถานะขนาดพอดีข้อความ ---
+            bot_y = 128 * S
+            pulse_v = 0.5 + 0.5 * math.sin(phase * 2.0)
+
+            dot_cx = rx1 + 7 * S
+            halo_r = int((5.0 + 4.0 * pulse_v) * S)
+            draw.ellipse(
+                [dot_cx - halo_r, bot_y - halo_r, dot_cx + halo_r, bot_y + halo_r],
+                outline=_lerp_color(accent_hi, bg_panel, pulse_v * 0.7),
+                width=int(1.6 * S),
+            )
+            draw.ellipse(
+                [dot_cx - 4 * S, bot_y - 4 * S, dot_cx + 4 * S, bot_y + 4 * S],
+                fill=accent,
+            )
 
             sub_info = (
-                f"PDF DEEP SCAN: {pdf_deep_count} FILES VERIFIED"
+                f"PDF DEEP SCAN: {pdf_deep_count} FILES"
                 if HAS_PYPDF
-                else "ALL DOCUMENTS & PAGES VERIFIED"
+                else "ALL DOCUMENTS VERIFIED"
             )
-            draw.text((rx1 + 14, bot_y), sub_info, fill=slate_muted, font=font_sub, anchor="lm")
+            draw.text((rx1 + 19 * S, bot_y), sub_info, fill=slate_muted, font=font_sub, anchor="lm")
 
-            # ป้ายชิปสถานะมุมขวาล่าง
-            chip_w = 114
-            chip_x1 = rx2 - chip_w
+            # ป้ายชิปสถานะมุมขวาล่าง (คำนวณความกว้างจากข้อความจริง ไม่มีวันตกขอบ + เอฟเฟกต์เน้นถ้าต้องตรวจ)
+            cb = draw.textbbox((0, 0), status_label, font=font_chip)
+            chip_w = (cb[2] - cb[0]) + 26 * S
+            chip_h = 24 * S
+            chip_x2 = rx2
+            chip_x1 = chip_x2 - chip_w
+            chip_y1 = bot_y - chip_h // 2
+            chip_y2 = bot_y + chip_h // 2
+
+            if attention_pulse:
+                c_outline = _lerp_color(border_panel, chip_border, 0.35 + 0.65 * pulse_v)
+                c_fill = _lerp_color(white, chip_bg, 0.5 + 0.5 * pulse_v)
+                # กรอบแสงเน้นด้านนอกเบาๆ
+                draw.rounded_rectangle(
+                    [chip_x1 - 2 * S, chip_y1 - 2 * S, chip_x2 + 2 * S, chip_y2 + 2 * S],
+                    radius=14 * S,
+                    outline=_lerp_color(bg_panel, chip_border, pulse_v * 0.45),
+                    width=int(1.4 * S),
+                )
+            else:
+                c_outline = chip_border
+                c_fill = chip_bg
+
             draw.rounded_rectangle(
-                [chip_x1, bot_y - 10, rx2, bot_y + 10],
-                radius=10,
-                fill=chip_bg,
-                outline=border_panel,
-                width=1,
+                [chip_x1, chip_y1, chip_x2, chip_y2],
+                radius=12 * S,
+                fill=c_fill,
+                outline=c_outline,
+                width=int(1.6 * S),
             )
             draw.text(
-                ((chip_x1 + rx2) // 2, bot_y),
+                ((chip_x1 + chip_x2) // 2, bot_y),
                 status_label,
                 fill=chip_fg,
                 font=font_chip,
                 anchor="mm",
             )
 
-            # แปลงเป็นโหมด Palette (P) เพื่อลดขนาดไฟล์ GIF ให้เล็กที่สุดและคมชัด
-            q_img = img.quantize(colors=48, method=Image.Quantize.MEDIANCUT)
-            frames.append(q_img)
+            # ย่อจาก 2x ลงเป็น Retina 1.28x ด้วย LANCZOS เพื่อให้ขอบโค้งและฟอนต์เนียนกริบ
+            out_img = img.resize((OUT_W, OUT_H), resample=_resample_lanczos())
+            frames.append(_quantize_clean(out_img, colors=128))
+
             if f_idx == total_frames - 1:
-                durations.append(2400)
+                durations.append(1600)
             elif f_idx >= build_steps:
-                durations.append(160)
+                durations.append(120)
             else:
-                durations.append(75)
+                durations.append(70)
 
         out = io.BytesIO()
         frames[0].save(
@@ -1567,7 +1923,7 @@ def generate_animated_hud_gif(
             optimize=True,
         )
         gif_data = out.getvalue()
-        print(f"สร้างมาตรวัด HUD เคลื่อนไหว (.gif) สำเร็จ ขนาด {format_size(len(gif_data))}", flush=True)
+        print(f"สร้างมาตรวัด HUD เคลื่อนไหวระดับ Retina (.gif) สำเร็จ ขนาด {format_size(len(gif_data))}", flush=True)
         return gif_data
     except Exception as e:
         print(f"ไม่สามารถสร้าง HUD GIF ได้ (สลับใช้มาตรวัด HTML แทน): {e}", flush=True)
@@ -1590,7 +1946,7 @@ def build_hud_gauge_panel(
             <tr>
               <td align="center">
                 <img src="cid:hud_gauge" alt="{html.escape(alt_text, quote=True)}" width="590"
-                     style="display:block; width:100%; max-width:590px; height:auto; border-radius:16px; border:0;" />
+                     style="display:block; width:100%; max-width:590px; height:auto; border-radius:18px; border:0;" />
               </td>
             </tr>
           </table>
@@ -1653,20 +2009,20 @@ def build_hud_gauge_panel(
     return f"""
       <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="margin-top:16px; background:#f7fcf9; border:1px solid #cce9db; border-radius:16px;">
         <tr>
-          <td style="padding:16px 18px;">
+          <td style="padding:18px 20px;">
             <table role="presentation" width="100%" cellspacing="0" cellpadding="0">
               <tr>
-                <td width="102" valign="middle" align="center" style="padding-right:16px;">
-                  <table role="presentation" cellspacing="0" cellpadding="0" style="width:94px; height:94px; border-radius:50%; border:2.5px solid {accent_color}; background:{ring_outer_bg};">
+                <td width="118" valign="middle" align="center" style="padding-right:18px;">
+                  <table role="presentation" cellspacing="0" cellpadding="0" style="width:110px; height:110px; border-radius:50%; border:3px solid {accent_color}; background:{ring_outer_bg};">
                     <tr>
-                      <td align="center" valign="middle" style="padding:4px;">
-                        <table role="presentation" cellspacing="0" cellpadding="0" style="width:80px; height:80px; border-radius:50%; border:1.5px dashed {ring_mid_color}; background:#ffffff;">
+                      <td align="center" valign="middle" style="padding:5px;">
+                        <table role="presentation" cellspacing="0" cellpadding="0" style="width:94px; height:94px; border-radius:50%; border:1.5px dashed {ring_mid_color}; background:#ffffff;">
                           <tr>
                             <td align="center" valign="middle">
-                              <div style="font-family:Consolas,'Segoe UI',monospace; font-size:18px; font-weight:700; color:{accent_color}; line-height:1.1;">
+                              <div style="font-family:Consolas,'Segoe UI',monospace; font-size:20px; font-weight:700; color:{accent_color}; line-height:1.1;">
                                 {health_pct}%
                               </div>
-                              <div style="font-family:Consolas,'Segoe UI',monospace; font-size:8.5px; font-weight:700; color:#64748b; letter-spacing:1px; margin-top:2px;">
+                              <div style="font-family:Consolas,'Segoe UI',monospace; font-size:9px; font-weight:700; color:#64748b; letter-spacing:1px; margin-top:3px;">
                                 HEALTH
                               </div>
                             </td>
@@ -1704,7 +2060,7 @@ def build_hud_gauge_panel(
                         {html.escape(deep_badge_text)}
                       </td>
                       <td align="right" valign="middle" style="padding-left:8px; white-space:nowrap;">
-                        <span style="display:inline-block; background:{chip_bg}; border:1px solid {chip_border}; color:{chip_fg}; font-family:Consolas,'Segoe UI',monospace; font-size:9.5px; font-weight:700; padding:2px 8px; border-radius:999px;">
+                        <span style="display:inline-block; background:{chip_bg}; border:1px solid {chip_border}; color:{chip_fg}; font-family:Consolas,'Segoe UI',monospace; font-size:9.5px; font-weight:700; padding:3px 10px; border-radius:999px;">
                           {status_code}
                         </span>
                       </td>
@@ -1731,8 +2087,9 @@ def build_email_html(
     min_ssl_days,
     avg_sec,
     logo_src: str = "",
-    use_animated_gif: bool = False,
+    available_gifs: set = None,
 ):
+    available_gifs = available_gifs or set()
     menu_display = fix_thai_typos(TARGET_MENU_NAME)
     total_checked = total_pages + total_files
     total_ok = ok_pages + ok_files
@@ -1796,6 +2153,24 @@ def build_email_html(
           </td>
         """
 
+    if "top_beam" in available_gifs:
+        top_bar_html = """
+          <tr>
+            <td style="padding:0; line-height:0; font-size:0; background-color:#008253;">
+              <img src="cid:top_beam" alt="" width="650" height="8"
+                   style="display:block; width:100%; max-width:650px; height:8px; border:0;" />
+            </td>
+          </tr>
+        """
+    else:
+        top_bar_html = """
+          <tr>
+            <td style="background-color:#008253; background-image:linear-gradient(90deg, #006b42 0%, #009963 55%, #34d399 100%); height:7px; line-height:7px; font-size:1px;">
+              &nbsp;
+            </td>
+          </tr>
+        """
+
     deep_badge_text = (
         f"เปิดตรวจโครงสร้างไฟล์ PDF แล้ว {pdf_deep_count} ไฟล์"
         if HAS_PYPDF
@@ -1808,7 +2183,7 @@ def build_email_html(
         deep_badge_text=deep_badge_text,
         total_ok=total_ok,
         total_checked=total_checked,
-        use_animated_gif=use_animated_gif,
+        use_animated_gif=("hud_gauge" in available_gifs),
     )
 
     if issue_items:
@@ -1915,8 +2290,19 @@ def build_email_html(
               </div>
             """
 
+        if "alert_banner" in available_gifs:
+            alert_banner_html = f"""
+              <div style="margin-bottom:10px;">
+                <img src="cid:alert_banner" alt="รายการที่ต้องตรวจสอบ {issue_count} รายการ" width="590"
+                     style="display:block; width:100%; max-width:590px; height:auto; border-radius:12px; border:0;" />
+              </div>
+            """
+        else:
+            alert_banner_html = ""
+
         issue_section_html = f"""
             <div style="margin-top:24px;">
+              {alert_banner_html}
               <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="margin-bottom:12px;">
                 <tr>
                   <td style="font-size:15px; font-weight:700; color:#064e3b;">
@@ -1983,12 +2369,8 @@ def build_email_html(
       <td align="center">
         <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width:650px; background:#ffffff; border-radius:22px; overflow:hidden; border:1px solid #d4e9de;">
 
-          <!-- TOP ANAMAI EMERALD ACCENT BAR -->
-          <tr>
-            <td style="background-color:#008253; background-image:linear-gradient(90deg, #006b42 0%, #009963 55%, #34d399 100%); height:6px; line-height:6px; font-size:1px;">
-              &nbsp;
-            </td>
-          </tr>
+          <!-- TOP ANIMATED SCANNING BEAM BAR -->
+          {top_bar_html}
 
           <!-- CLEAN AIRY OFFICIAL HEADER -->
           <tr>
@@ -2023,7 +2405,7 @@ def build_email_html(
                 </tr>
               </table>
 
-              <!-- HUD GAUGE + SEGMENTED PROGRESS BAR -->
+              <!-- RETINA HUD GAUGE + CORNER & EDGE EFFECTS -->
               {hud_gauge_html}
             </td>
           </tr>
@@ -2192,16 +2574,17 @@ def send_morning_email(
     plain_body: str,
     html_body: str,
     logo_info: dict,
-    hud_gif_bytes: bytes = None,
+    inline_gifs: dict = None,
 ):
     sender = os.environ["GMAIL_SENDER"]
     app_password = os.environ["GMAIL_APP_PASSWORD"]
     receiver = os.environ["GMAIL_RECEIVER"]
 
+    inline_gifs = inline_gifs or {}
     has_cid_logo = logo_info.get("mode") == "cid" and logo_info.get("bytes")
-    has_hud_gif = bool(hud_gif_bytes)
+    has_inline_media = bool(has_cid_logo or inline_gifs)
 
-    if has_cid_logo or has_hud_gif:
+    if has_inline_media:
         msg = MIMEMultipart("related")
         msg["Subject"] = subject
         msg["From"] = sender
@@ -2219,10 +2602,12 @@ def send_morning_email(
             img.add_header("Content-Disposition", "inline")
             msg.attach(img)
 
-        if has_hud_gif:
-            gif_img = MIMEImage(hud_gif_bytes, _subtype="gif")
-            gif_img.add_header("Content-ID", "<hud_gauge>")
-            gif_img.add_header("X-Attachment-Id", "hud_gauge")
+        for cid_name, gif_bytes in inline_gifs.items():
+            if not gif_bytes:
+                continue
+            gif_img = MIMEImage(gif_bytes, _subtype="gif")
+            gif_img.add_header("Content-ID", f"<{cid_name}>")
+            gif_img.add_header("X-Attachment-Id", cid_name)
             gif_img.add_header("Content-Disposition", "inline")
             msg.attach(gif_img)
     else:
@@ -2541,8 +2926,14 @@ def main():
 
     total_checked = total_pages + total_files
     total_ok = ok_pages + ok_files
-    all_good = len(issue_items) == 0
+    issue_count = len(issue_items)
+    all_good = issue_count == 0
     health_pct = round((total_ok / total_checked) * 100, 1) if total_checked > 0 else 0.0
+
+    inline_gifs = {}
+    top_beam_bytes = generate_top_beam_gif(all_good=all_good)
+    if top_beam_bytes:
+        inline_gifs["top_beam"] = top_beam_bytes
 
     hud_gif_bytes = generate_animated_hud_gif(
         health_pct=health_pct,
@@ -2551,9 +2942,15 @@ def main():
         total_checked=total_checked,
         pdf_deep_count=pdf_deep_count,
     )
+    if hud_gif_bytes:
+        inline_gifs["hud_gauge"] = hud_gif_bytes
+
+    if issue_count > 0:
+        alert_banner_bytes = generate_alert_header_gif(issue_count=issue_count)
+        if alert_banner_bytes:
+            inline_gifs["alert_banner"] = alert_banner_bytes
 
     menu_display = fix_thai_typos(TARGET_MENU_NAME)
-    issue_count = len(issue_items)
     if issue_count == 0:
         subject = f"[ปกติ 100%] ตรวจเว็บและไฟล์ {total_files} ไฟล์ เมนู {menu_display} ({date_th})"
     else:
@@ -2574,10 +2971,10 @@ def main():
         min_ssl_days,
         avg_sec,
         logo_src=logo_info["url"],
-        use_animated_gif=bool(hud_gif_bytes),
+        available_gifs=set(inline_gifs.keys()),
     )
 
-    send_morning_email(subject, plain_body, html_body, logo_info, hud_gif_bytes=hud_gif_bytes)
+    send_morning_email(subject, plain_body, html_body, logo_info, inline_gifs=inline_gifs)
     print(
         f"เสร็จสมบูรณ์! ตรวจหน้าเว็บ {ok_pages}/{total_pages} หน้า และไฟล์เอกสาร {ok_files}/{total_files} ไฟล์ (PDF ตรวจโครงสร้าง: {pdf_deep_count} ไฟล์)",
         flush=True,
