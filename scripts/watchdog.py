@@ -30,10 +30,13 @@ BASE_URL = "https://planning.anamai.moph.go.th/th/home"
 TARGET_MENU_NAME = "ดาวน์โหลดเอกสาร"
 REQUIRED_DOMAIN_KEYWORD = "planning"
 
-# (ไม่บังคับ) หากฝากรูปโลโก้เป็น .jpg หรือ .png ไว้บนเว็บสาธารณะ สามารถวาง Direct Link ตรงนี้ได้
-CUSTOM_LOGO_URL = ""
+# Direct Link โลโก้กองแผนงาน (เรียกตรงผ่าน URL ไม่ติดแถบไฟล์แนบ/noname ในหน้า Inbox)
+CUSTOM_LOGO_URL = "https://i.postimg.cc/Njp510Cj/Gemini-Generated-Image-eu6fm9eu6fm9eu6f.jpg"
 
-# ลิงก์โลโก้ .png/.jpg ที่จะลองดึงจาก GitHub ก่อน (ไม่รองรับ .jfif เพราะ Gmail มักบล็อก)
+# ขนาดโลโก้ในหัวรายงาน (พิกเซล)
+LOGO_SIZE_PX = 84
+
+# ลิงก์สำรองกรณีเว้นว่าง CUSTOM_LOGO_URL
 PUBLIC_LOGO_CANDIDATE_URLS = (
     "https://raw.githubusercontent.com/Chanya2011/planning-watchdog/main/logo.png",
     "https://raw.githubusercontent.com/Chanya2011/planning-watchdog/main/logo.jpg",
@@ -42,7 +45,7 @@ PUBLIC_LOGO_CANDIDATE_URLS = (
     "https://raw.githubusercontent.com/Chanya2011/planning-watchdog/main/assets/logo.jpg",
 )
 
-# ไฟล์โลโก้ใน Repo สำหรับฝังอัตโนมัติกรณีไม่มีลิงก์สาธารณะ (รองรับ images.jfif)
+# ไฟล์สำรองใน Repo กรณีไม่ได้ตั้งลิงก์โลโก้สาธารณะ
 LOCAL_LOGO_CANDIDATE_PATHS = (
     "assets/logo.png",
     "assets/logo.jpg",
@@ -210,13 +213,13 @@ def detect_image_subtype(data: bytes):
 
 
 def resolve_email_logo(session):
-    """เลือกลิงก์โลโก้สาธารณะ (.png/.jpg) ที่ Gmail โหลดได้ก่อน หากไม่พบจะฝังไฟล์โลโก้จาก Repo อัตโนมัติ"""
-    url_candidates = []
-    if CUSTOM_LOGO_URL.strip():
-        url_candidates.append(CUSTOM_LOGO_URL.strip())
-    url_candidates.extend(PUBLIC_LOGO_CANDIDATE_URLS)
+    """ใช้ CUSTOM_LOGO_URL โดยตรงเพื่อไม่ให้ติดไฟล์แนบ หากเว้นว่างจึงค่อยค้นหาจากลิงก์สำรองหรือไฟล์ใน Repo"""
+    custom_url = CUSTOM_LOGO_URL.strip()
+    if custom_url:
+        print(f"ใช้โลโก้จาก Direct Link โดยตรง (ไม่ติดไฟล์แนบ): {custom_url}", flush=True)
+        return {"mode": "url", "url": custom_url, "bytes": None, "subtype": None}
 
-    for url in url_candidates:
+    for url in PUBLIC_LOGO_CANDIDATE_URLS:
         try:
             resp = session.get(url, timeout=(4, 8), allow_redirects=True)
             ctype = (resp.headers.get("Content-Type") or "").lower()
@@ -240,10 +243,7 @@ def resolve_email_logo(session):
                     data = candidate.read_bytes()
                     subtype = detect_image_subtype(data)
                     if data and subtype:
-                        print(
-                            f"ฝังโลโก้จากไฟล์ใน Repo: {candidate} ({subtype}) — หากต้องการไม่ให้มีไอคอนแนบ ให้เปลี่ยนชื่อไฟล์บน GitHub เป็น logo.jpg",
-                            flush=True,
-                        )
+                        print(f"ฝังโลโก้จากไฟล์ใน Repo: {candidate} ({subtype})", flush=True)
                         return {
                             "mode": "cid",
                             "url": "cid:planning_logo",
@@ -253,7 +253,7 @@ def resolve_email_logo(session):
                 except Exception as e:
                     print(f"อ่านไฟล์โลโก้ {candidate} ไม่สำเร็จ: {e}", flush=True)
 
-    print("ไม่พบไฟล์โลโก้ใน Repo (จะส่งรายงานโดยไม่มีรูปโลโก้)", flush=True)
+    print("ไม่พบไฟล์โลโก้ (จะส่งรายงานโดยไม่มีรูปโลโก้)", flush=True)
     return {"mode": "none", "url": "", "bytes": None, "subtype": None}
 
 
@@ -1340,10 +1340,11 @@ def build_email_html(
     logo_cell_html = ""
     if logo_src:
         safe_logo_src = html.escape(logo_src, quote=True)
+        logo_td_width = LOGO_SIZE_PX + 16
         logo_cell_html = f"""
-          <td width="68" valign="middle" style="padding-right:14px;">
-            <img src="{safe_logo_src}" alt="" width="58" height="58"
-                 style="display:block; width:58px; height:58px; border-radius:50%; border:2px solid #d1fae5; background:#ffffff;" />
+          <td width="{logo_td_width}" valign="middle" style="padding-right:16px;">
+            <img src="{safe_logo_src}" alt="" width="{LOGO_SIZE_PX}" height="{LOGO_SIZE_PX}"
+                 style="display:block; width:{LOGO_SIZE_PX}px; height:{LOGO_SIZE_PX}px; object-fit:cover; border-radius:50%; border:2.5px solid #a7f3d0; background:#ffffff;" />
           </td>
         """
 
@@ -1530,7 +1531,7 @@ def build_email_html(
             </td>
           </tr>
 
-          <!-- WHITE OFFICIAL HEADER WITH TOP-LEFT LOGO -->
+          <!-- WHITE OFFICIAL HEADER WITH LARGE TOP-LEFT LOGO -->
           <tr>
             <td style="background:#ffffff; padding:22px 26px 18px 26px; border-bottom:1px solid #e2f1e8;">
               <table role="presentation" width="100%" cellspacing="0" cellpadding="0">
@@ -1543,16 +1544,16 @@ def build_email_html(
                     <div style="font-size:20px; font-weight:700; color:#0f172a; line-height:1.35; margin-top:2px;">
                       รายงานตรวจเว็บและไฟล์เอกสาร
                     </div>
-                  </td>
-                  <td valign="top" align="right" style="padding-left:10px; white-space:nowrap;">
-                    <span style="display:inline-block; background:{pill_bg}; border:1px solid {pill_border}; color:{pill_text_color}; font-size:12px; font-weight:700; padding:5px 12px; border-radius:999px;">
-                      <span style="color:{pill_dot};">&#9679;</span>&nbsp;{pill_text}
-                    </span>
+                    <div style="margin-top:8px;">
+                      <span style="display:inline-block; background:{pill_bg}; border:1px solid {pill_border}; color:{pill_text_color}; font-size:12px; font-weight:700; padding:4px 12px; border-radius:999px;">
+                        <span style="color:{pill_dot};">&#9679;</span>&nbsp;{pill_text}
+                      </span>
+                    </div>
                   </td>
                 </tr>
               </table>
 
-              <div style="font-size:13px; color:#475569; margin-top:12px; line-height:1.6;">
+              <div style="font-size:13px; color:#475569; margin-top:14px; line-height:1.6;">
                 เมนู: <strong style="color:#065f46;">{html.escape(menu_display)}</strong> (เจาะลึก 3 ชั้น) &bull; {html.escape(date_th)} เวลา {html.escape(time_th)}
               </div>
 
