@@ -12,6 +12,7 @@ from bs4 import BeautifulSoup
 
 BASE_URL = "https://planning.anamai.moph.go.th/th/home"
 TARGET_MENU_NAME = "ดาวน์โหลดเอกสาร"
+REQUIRED_DOMAIN_KEYWORD = "planning"
 HEADERS = {
     "User-Agent": "AnamaiPlanning-InternWatchdog/1.0 (+public-link-check)"
 }
@@ -60,6 +61,7 @@ def crawl_download_menu(base_url: str):
         ):
             candidates.append(el)
 
+    raw_links = []
     for el in candidates:
         parent = el.parent
         for _ in range(4):
@@ -67,35 +69,48 @@ def crawl_download_menu(base_url: str):
                 break
             links = _collect_valid_links(parent, base_url)
             if 4 <= len(links) <= 100:
-                return links
-            parent = parent.parent
-
-    fallback = []
-    for a in soup.find_all("a", href=True):
-        if TARGET_MENU_NAME in a.get_text(" ", strip=True):
-            full_url = urljoin(base_url, a["href"]).split("#")[0].strip()
-            parsed = urlparse(full_url)
-            if parsed.scheme in ("http", "https") and parsed.hostname:
-                fallback.append(
-                    {
-                        "name": TARGET_MENU_NAME,
-                        "url": full_url,
-                        "domain": parsed.hostname,
-                    }
-                )
+                raw_links = links
                 break
-    return fallback
+            parent = parent.parent
+        if raw_links:
+            break
+
+    if not raw_links:
+        for a in soup.find_all("a", href=True):
+            if TARGET_MENU_NAME in a.get_text(" ", strip=True):
+                full_url = urljoin(base_url, a["href"]).split("#")[0].strip()
+                parsed = urlparse(full_url)
+                if parsed.scheme in ("http", "https") and parsed.hostname:
+                    raw_links.append(
+                        {
+                            "name": TARGET_MENU_NAME,
+                            "url": full_url,
+                            "domain": parsed.hostname,
+                        }
+                    )
+                    break
+
+    filtered_links = [
+        item
+        for item in raw_links
+        if REQUIRED_DOMAIN_KEYWORD in (item["domain"] or "").lower()
+    ]
+    print(
+        f"พบในเมนูทั้งหมด {len(raw_links)} รายการ -> กรองเฉพาะโดเมนที่มี '{REQUIRED_DOMAIN_KEYWORD}' เหลือ {len(filtered_links)} รายการ",
+        flush=True,
+    )
+    return filtered_links
 
 
 def check_url_status(url: str):
     try:
         with requests.get(
-            url, headers=HEADERS, timeout=(5, 15), allow_redirects=True, stream=True
+            url, headers=HEADERS, timeout=(5, 8), allow_redirects=True, stream=True
         ) as r:
             elapsed_sec = round(r.elapsed.total_seconds(), 2)
             return r.status_code, elapsed_sec, ""
     except requests.Timeout:
-        return "TIMEOUT", None, "ไม่ตอบสนองภายใน 15 วินาที"
+        return "TIMEOUT", None, "ไม่ตอบสนองภายใน 8 วินาที"
     except Exception as e:
         return "ERROR", None, str(e)[:120]
 
@@ -135,7 +150,10 @@ def send_morning_email(subject: str, body: str):
 def main():
     targets = crawl_download_menu(BASE_URL)
     total = len(targets)
-    print(f"พบลิงก์ใน '{TARGET_MENU_NAME}' ทั้งหมด {total} รายการ", flush=True)
+    print(
+        f"กำลังตรวจสอบลิงก์ที่มี '{REQUIRED_DOMAIN_KEYWORD}' ทั้งหมด {total} รายการ",
+        flush=True,
+    )
 
     https_domains = sorted(
         {t["domain"] for t in targets if t["url"].startswith("https://") and t["domain"]}
@@ -197,10 +215,10 @@ def main():
         )
 
     issue_count = total - ok_count
-    subject = f"[เช้านี้] รายงานเมนู{TARGET_MENU_NAME} ({date_str}) | ปกติ {ok_count}/{total}"
+    subject = f"[เช้านี้] รายงานเมนู{TARGET_MENU_NAME} (เฉพาะ {REQUIRED_DOMAIN_KEYWORD}) ({date_str}) | ปกติ {ok_count}/{total}"
 
     body_parts = [
-        f"สรุปสถานะประจำวัน ({date_str} เวลา {time_str}) — เฉพาะเมนู '{TARGET_MENU_NAME}'",
+        f"สรุปสถานะประจำวัน ({date_str} เวลา {time_str}) — เฉพาะเมนู '{TARGET_MENU_NAME}' (กรองเฉพาะโดเมน '{REQUIRED_DOMAIN_KEYWORD}')",
         "=" * 60,
         f"ตรวจสอบทั้งหมด: {total} รายการ | ปกติ: {ok_count} | พบปัญหา/ต้องเช็ก: {issue_count}",
         "",
