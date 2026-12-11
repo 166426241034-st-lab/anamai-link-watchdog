@@ -90,12 +90,12 @@ def crawl_download_menu(base_url: str):
 def check_url_status(url: str):
     try:
         with requests.get(
-            url, headers=HEADERS, timeout=(5, 8), allow_redirects=True, stream=True
+            url, headers=HEADERS, timeout=(5, 15), allow_redirects=True, stream=True
         ) as r:
             elapsed_sec = round(r.elapsed.total_seconds(), 2)
             return r.status_code, elapsed_sec, ""
     except requests.Timeout:
-        return "TIMEOUT", None, "ไม่ตอบสนองภายใน 8 วินาที"
+        return "TIMEOUT", None, "ไม่ตอบสนองภายใน 15 วินาที"
     except Exception as e:
         return "ERROR", None, str(e)[:120]
 
