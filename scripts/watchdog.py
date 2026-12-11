@@ -8,10 +8,8 @@ import ssl
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
-from email.mime.image import MIMEImage
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
-from pathlib import Path
 from urllib.parse import unquote, urljoin, urlparse
 
 import requests
@@ -29,6 +27,9 @@ except ImportError:
 BASE_URL = "https://planning.anamai.moph.go.th/th/home"
 TARGET_MENU_NAME = "ดาวน์โหลดเอกสาร"
 REQUIRED_DOMAIN_KEYWORD = "planning"
+
+# ลิงก์โลโก้กองแผนงานจาก GitHub โดยตรง (แสดงซ้ายบนและไม่ติดแถบไฟล์แนบในหน้า Inbox)
+LOGO_URL = "https://raw.githubusercontent.com/Chanya2011/planning-watchdog/main/images.jfif"
 
 HEADERS = {
     "User-Agent": (
@@ -53,20 +54,6 @@ MAX_TOTAL_SUBPAGES = 250
 MAX_TOTAL_FILES = 600
 MAX_PDF_DEEP_CHECK_MB = 15
 MAX_ISSUES_IN_EMAIL = 40
-
-# รายชื่อไฟล์โลโก้ที่สคริปต์จะค้นหาอัตโนมัติใน Repo
-LOGO_CANDIDATE_PATHS = (
-    "assets/logo.png",
-    "assets/logo.jpg",
-    "assets/logo.jpeg",
-    "assets/logo.jfif",
-    "assets/images.jfif",
-    "logo.png",
-    "logo.jpg",
-    "logo.jpeg",
-    "logo.jfif",
-    "images.jfif",
-)
 # =====================================================================
 
 FILE_EXTENSIONS = (
@@ -173,41 +160,6 @@ THAI_MONTHS = [
 ]
 
 
-def detect_image_subtype(data: bytes):
-    if data.startswith(b"\x89PNG\r\n\x1a\n"):
-        return "png"
-    if data.startswith(b"\xff\xd8\xff"):
-        return "jpeg"
-    if data.startswith((b"GIF87a", b"GIF89a")):
-        return "gif"
-    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
-        return "webp"
-    return "jpeg"
-
-
-def load_logo_image():
-    """ค้นหาและโหลดไฟล์โลโก้กองแผนงานจากใน Repo เพื่อฝังในอีเมลโดยตรง"""
-    repo_root = Path(__file__).resolve().parent.parent
-    search_roots = [repo_root, Path.cwd()]
-
-    for root in search_roots:
-        for rel_path in LOGO_CANDIDATE_PATHS:
-            candidate = root / rel_path
-            if candidate.is_file():
-                try:
-                    data = candidate.read_bytes()
-                    if data:
-                        subtype = detect_image_subtype(data)
-                        ext = "jpg" if subtype == "jpeg" else subtype
-                        print(f"พบไฟล์โลโก้หน่วยงาน: {candidate} ({subtype})", flush=True)
-                        return data, subtype, f"planning_logo.{ext}"
-                except Exception as e:
-                    print(f"ไม่สามารถอ่านไฟล์โลโก้ {candidate}: {e}", flush=True)
-
-    print("ไม่พบไฟล์โลโก้ใน Repo (จะส่งรายงานโดยไม่มีรูปโลโก้ — อัปโหลดเป็น assets/logo.jpg หรือ images.jfif ได้เลย)", flush=True)
-    return None, None, None
-
-
 def create_session():
     session = requests.Session()
     adapter = HTTPAdapter(pool_connections=MAX_WORKERS * 2, pool_maxsize=MAX_WORKERS * 2)
@@ -290,7 +242,7 @@ def clean_document_title(text: str):
     t = re.sub(r"เข้าชม\s*[\d,]+\s*ครั้ง", " ", t, flags=re.I)
     t = re.sub(r"\b\d+(?:\.\d+)?\s*(?:KB|MB|GB|Bytes?)\b", " ", t, flags=re.I)
     t = re.sub(
-        r"\b(คลิกเพื่อดาวน์โหลด|คลิกดาวน์โหลด|ดาวน์โหลดไฟล์|ดาวน์โหลด|download|โหลดไฟล์|ดูรายละเอียด|ขนาดไฟล์|เปิดดู)\b",
+        r"(?<!\S)(คลิกเพื่อดาวน์โหลด|คลิกดาวน์โหลด|ดาวน์โหลดไฟล์|ดาวน์โหลด|download|โหลดไฟล์|ดูรายละเอียด|ขนาดไฟล์|เปิดดู)(?!\S)",
         " ",
         t,
         flags=re.I,
@@ -1243,7 +1195,7 @@ def build_email_html(
     issue_items: list,
     min_ssl_days,
     avg_sec,
-    has_logo: bool = False,
+    logo_url: str = "",
 ):
     total_checked = total_pages + total_files
     total_ok = ok_pages + ok_files
@@ -1288,11 +1240,12 @@ def build_email_html(
         ssl_sub = f"ใช้งานได้อีก {min_ssl_days} วัน"
 
     logo_cell_html = ""
-    if has_logo:
-        logo_cell_html = """
+    if logo_url:
+        safe_logo_url = html.escape(logo_url, quote=True)
+        logo_cell_html = f"""
           <td width="68" valign="middle" style="padding-right:14px;">
-            <img src="cid:planning_logo" alt="กองแผนงาน กรมอนามัย" width="60" height="60"
-                 style="display:block; width:60px; height:60px; border-radius:50%; border:2px solid #d1fae5; background:#ffffff;" />
+            <img src="{safe_logo_url}" alt="กองแผนงาน กรมอนามัย" width="60" height="60"
+                 style="display:block; width:60px; height:60px; object-fit:cover; border-radius:50%; border:2px solid #d1fae5; background:#ffffff;" />
           </td>
         """
 
@@ -1489,9 +1442,6 @@ def build_email_html(
                     <div style="font-size:21px; font-weight:700; color:#0f172a; line-height:1.3; margin-top:2px;">
                       รายงานตรวจเว็บและไฟล์เอกสาร
                     </div>
-                    <div style="font-size:13px; color:#64748b; margin-top:4px; line-height:1.45;">
-                      เมนู &ldquo;{html.escape(TARGET_MENU_NAME)}&rdquo; (เจาะลึก 3 ชั้น) &bull; {html.escape(date_th)} เวลา {html.escape(time_th)}
-                    </div>
                   </td>
                   <td valign="top" align="right" style="padding-left:10px; white-space:nowrap;">
                     <span style="display:inline-block; background:{pill_bg}; border:1px solid {pill_border}; color:{pill_text_color}; font-size:12px; font-weight:700; padding:5px 12px; border-radius:999px;">
@@ -1501,8 +1451,12 @@ def build_email_html(
                 </tr>
               </table>
 
+              <div style="font-size:13px; color:#475569; margin-top:10px; line-height:1.5;">
+                เมนู: <strong style="color:#065f46;">{html.escape(TARGET_MENU_NAME)}</strong> (เจาะลึก 3 ชั้น) &bull; {html.escape(date_th)} เวลา {html.escape(time_th)}
+              </div>
+
               <!-- ANAMAI GREEN HEALTH SCORE BANNER -->
-              <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="margin-top:18px; background-color:#007a4d; background-image:linear-gradient(135deg, #006640 0%, #008253 58%, #059669 100%); border-radius:15px;">
+              <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="margin-top:16px; background-color:#007a4d; background-image:linear-gradient(135deg, #006640 0%, #008253 58%, #059669 100%); border-radius:15px;">
                 <tr>
                   <td style="padding:16px 18px; color:#ffffff;">
                     <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="margin-bottom:10px;">
@@ -1649,7 +1603,7 @@ def build_email_plain(
     min_ssl_days,
 ):
     lines = [
-        f"กองแผนงาน กรมอนามัย — รายงานตรวจเว็บและไฟล์เอกสาร เมนู '{TARGET_MENU_NAME}'",
+        f"กองแผนงาน กรมอนามัย — รายงานตรวจเว็บและไฟล์เอกสาร เมนู: {TARGET_MENU_NAME}",
         f"ประจำวันที่ {date_th} เวลา {time_th}",
         f"หน้าเว็บ: ปกติ {ok_pages}/{total_pages} | ไฟล์เอกสารย่อย: ปกติ {ok_files}/{total_files} | ต้องตรวจสอบ: {len(issue_items)}",
         "",
@@ -1676,37 +1630,26 @@ def build_email_plain(
     return "\n".join(lines)
 
 
-def send_morning_email(subject: str, plain_body: str, html_body: str, logo_tuple):
+def send_morning_email(subject: str, plain_body: str, html_body: str):
     sender = os.environ["GMAIL_SENDER"]
     app_password = os.environ["GMAIL_APP_PASSWORD"]
     receiver = os.environ["GMAIL_RECEIVER"]
 
-    msg_root = MIMEMultipart("related")
-    msg_root["Subject"] = subject
-    msg_root["From"] = sender
-    msg_root["To"] = receiver
+    msg = MIMEMultipart("alternative")
+    msg["Subject"] = subject
+    msg["From"] = sender
+    msg["To"] = receiver
 
-    msg_alt = MIMEMultipart("alternative")
-    msg_alt.attach(MIMEText(plain_body, "plain", "utf-8"))
-    msg_alt.attach(MIMEText(html_body, "html", "utf-8"))
-    msg_root.attach(msg_alt)
-
-    logo_bytes, logo_subtype, logo_name = logo_tuple
-    if logo_bytes:
-        img = MIMEImage(logo_bytes, _subtype=logo_subtype)
-        img.add_header("Content-ID", "<planning_logo>")
-        img.add_header("Content-Disposition", "inline", filename=logo_name)
-        msg_root.attach(img)
+    msg.attach(MIMEText(plain_body, "plain", "utf-8"))
+    msg.attach(MIMEText(html_body, "html", "utf-8"))
 
     with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=20) as server:
         server.login(sender, app_password)
-        server.send_message(msg_root)
+        server.send_message(msg)
 
 
 def main():
     session = create_session()
-    logo_tuple = load_logo_image()
-    has_logo = logo_tuple[0] is not None
 
     print(
         f"สถานะโหมดตรวจ PDF (pypdf): {'เปิดใช้งาน (ตรวจหน้า 1 และรองรับเอกสาร 1 หน้า)' if HAS_PYPDF else 'ตรวจหัวไฟล์+ขนาด'}",
@@ -1971,10 +1914,10 @@ def main():
         issue_items,
         min_ssl_days,
         avg_sec,
-        has_logo=has_logo,
+        logo_url=LOGO_URL,
     )
 
-    send_morning_email(subject, plain_body, html_body, logo_tuple)
+    send_morning_email(subject, plain_body, html_body)
     print(
         f"เสร็จสมบูรณ์! ตรวจหน้าเว็บ {ok_pages}/{total_pages} หน้า และไฟล์เอกสาร {ok_files}/{total_files} ไฟล์ (PDF ตรวจโครงสร้าง: {pdf_deep_count} ไฟล์)",
         flush=True,
