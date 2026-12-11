@@ -8,8 +8,10 @@ import ssl
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
+from email.mime.image import MIMEImage
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
+from pathlib import Path
 from urllib.parse import unquote, urljoin, urlparse
 
 import requests
@@ -28,7 +30,6 @@ BASE_URL = "https://planning.anamai.moph.go.th/th/home"
 TARGET_MENU_NAME = "ดาวน์โหลดเอกสาร"
 REQUIRED_DOMAIN_KEYWORD = "planning"
 
-# ใช้ Header แบบเบราว์เซอร์ปกติ ลดโอกาสโดนเว็บหน่วยงานคืนค่า 500/403
 HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -41,18 +42,31 @@ HEADERS = {
 
 TH_TZ = timezone(timedelta(hours=7))
 
-MAX_WORKERS = 3                # ลดเธรดลงเพื่อไม่ให้เซิร์ฟเวอร์เว็บสะดุดจนคืน 500
-PAGE_TIMEOUT = (6, 15)         # เวลารอสูงสุดของหน้าเว็บ (วินาที)
-FILE_TIMEOUT = (6, 20)         # เวลารอสูงสุดของไฟล์ดาวน์โหลด (วินาที)
+MAX_WORKERS = 3
+PAGE_TIMEOUT = (6, 15)
+FILE_TIMEOUT = (6, 20)
 RETRY_STATUSES = {429, 500, 502, 503, 504}
-RETRY_DELAY_SEC = 1.8          # พักก่อนลองยิงซ้ำเมื่อเจอ 500/Timeout ชั่วคราว
+RETRY_DELAY_SEC = 1.8
 
-# เพดานป้องกันการรันนานเกินไปบน GitHub Actions
-MAX_SUBPAGES_PER_MENU = 25     # สูงสุดกี่รายการย่อยต่อ 1 เมนู
-MAX_TOTAL_SUBPAGES = 250       # สูงสุดกี่หน้ารายการย่อยรวมทั้งหมด
-MAX_TOTAL_FILES = 600          # สูงสุดกี่ไฟล์ย่อยรวมทั้งหมดต่อรอบ
-MAX_PDF_DEEP_CHECK_MB = 15     # เปิดเช็กหน้า 1 จริงสำหรับ PDF ที่ไม่เกินกี่ MB
-MAX_ISSUES_IN_EMAIL = 40       # แสดงการ์ดปัญหาสูงสุดในอีเมล
+MAX_SUBPAGES_PER_MENU = 25
+MAX_TOTAL_SUBPAGES = 250
+MAX_TOTAL_FILES = 600
+MAX_PDF_DEEP_CHECK_MB = 15
+MAX_ISSUES_IN_EMAIL = 40
+
+# รายชื่อไฟล์โลโก้ที่สคริปต์จะค้นหาอัตโนมัติใน Repo
+LOGO_CANDIDATE_PATHS = (
+    "assets/logo.png",
+    "assets/logo.jpg",
+    "assets/logo.jpeg",
+    "assets/logo.jfif",
+    "assets/images.jfif",
+    "logo.png",
+    "logo.jpg",
+    "logo.jpeg",
+    "logo.jfif",
+    "images.jfif",
+)
 # =====================================================================
 
 FILE_EXTENSIONS = (
@@ -72,7 +86,6 @@ FILE_EXTENSIONS = (
 
 IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".ico", ".bmp")
 
-# เส้นทางที่มักเป็นจุดเก็บ/โหลดไฟล์จริง (หลีกเลี่ยงคำกว้างๆ ที่ชนชื่อหน้าเว็บ)
 DIRECT_STORAGE_HINTS = (
     "/web-upload/",
     "/uploads/",
@@ -88,6 +101,14 @@ DOWNLOAD_ENDPOINT_REGEX = re.compile(
     r"/(download|file|files|attach|attachment)(/\d+)+/?$", re.I
 )
 
+NON_DOCUMENT_PATH_KEYWORDS = (
+    "/poll",
+    "/poll-detail",
+    "/survey",
+    "/questionnaire",
+    "/vote",
+)
+
 SKIP_PATH_KEYWORDS = (
     "/login",
     "/logout",
@@ -99,7 +120,7 @@ SKIP_PATH_KEYWORDS = (
     "/feed",
     "/cart",
     "/share",
-)
+) + NON_DOCUMENT_PATH_KEYWORDS
 
 GENERIC_BUTTON_TEXTS = {
     "",
@@ -152,6 +173,41 @@ THAI_MONTHS = [
 ]
 
 
+def detect_image_subtype(data: bytes):
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "jpeg"
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        return "gif"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "webp"
+    return "jpeg"
+
+
+def load_logo_image():
+    """ค้นหาและโหลดไฟล์โลโก้กองแผนงานจากใน Repo เพื่อฝังในอีเมลโดยตรง"""
+    repo_root = Path(__file__).resolve().parent.parent
+    search_roots = [repo_root, Path.cwd()]
+
+    for root in search_roots:
+        for rel_path in LOGO_CANDIDATE_PATHS:
+            candidate = root / rel_path
+            if candidate.is_file():
+                try:
+                    data = candidate.read_bytes()
+                    if data:
+                        subtype = detect_image_subtype(data)
+                        ext = "jpg" if subtype == "jpeg" else subtype
+                        print(f"พบไฟล์โลโก้หน่วยงาน: {candidate} ({subtype})", flush=True)
+                        return data, subtype, f"planning_logo.{ext}"
+                except Exception as e:
+                    print(f"ไม่สามารถอ่านไฟล์โลโก้ {candidate}: {e}", flush=True)
+
+    print("ไม่พบไฟล์โลโก้ใน Repo (จะส่งรายงานโดยไม่มีรูปโลโก้ — อัปโหลดเป็น assets/logo.jpg หรือ images.jfif ได้เลย)", flush=True)
+    return None, None, None
+
+
 def create_session():
     session = requests.Session()
     adapter = HTTPAdapter(pool_connections=MAX_WORKERS * 2, pool_maxsize=MAX_WORKERS * 2)
@@ -187,6 +243,16 @@ def is_planning_url(url: str):
     )
 
 
+def is_non_document_url(url: str, name: str = ""):
+    path_lower = urlparse(url).path.lower()
+    if any(kw in path_lower for kw in NON_DOCUMENT_PATH_KEYWORDS):
+        return True
+    name_lower = (name or "").strip().lower()
+    if name_lower.startswith("แบบสอบถามประเมินความพึงพอใจ"):
+        return True
+    return False
+
+
 def get_ext_from_string(text: str):
     if not text:
         return ""
@@ -220,7 +286,6 @@ def clean_document_title(text: str):
     if not text:
         return ""
     t = re.sub(r"\s+", " ", text).strip()
-    # ลบข้อความปุ่มและสถิติการดาวน์โหลด/ขนาดไฟล์ที่ติดมาในแถวเดียวกัน
     t = re.sub(r"ดาวน์โหลด\s*[\d,]+\s*ครั้ง", " ", t, flags=re.I)
     t = re.sub(r"เข้าชม\s*[\d,]+\s*ครั้ง", " ", t, flags=re.I)
     t = re.sub(r"\b\d+(?:\.\d+)?\s*(?:KB|MB|GB|Bytes?)\b", " ", t, flags=re.I)
@@ -248,7 +313,6 @@ def is_file_link_candidate(url: str, link_text: str, a_tag=None):
     if any(hint in path_lower for hint in DIRECT_STORAGE_HINTS):
         return True
     if text_lower in GENERIC_BUTTON_TEXTS - {""}:
-        # ปุ่มที่เขียนตรงๆ ว่า "ดาวน์โหลด" หรือ "PDF"
         if text_lower != TARGET_MENU_NAME.lower():
             return True
     if text_lower.startswith("ดาวน์โหลด") and len(text_lower) <= 18 and "เอกสาร" not in text_lower:
@@ -293,6 +357,32 @@ def _collect_valid_links(container, base_url: str, limit: int = 200):
     return found
 
 
+def _find_menu_links_in_scope(scope, base_url: str):
+    candidates = []
+    for el in scope.find_all(["a", "button", "span", "div", "li"]):
+        txt = el.get_text(" ", strip=True)
+        if txt == TARGET_MENU_NAME or (
+            TARGET_MENU_NAME in txt and len(txt) <= len(TARGET_MENU_NAME) + 10
+        ):
+            candidates.append(el)
+
+    for el in candidates:
+        parent = el.parent
+        for _ in range(4):
+            if not parent or parent.name in ("body", "html", "nav", "header"):
+                break
+            parent_text = parent.get_text(" ", strip=True)
+            if "เกี่ยวกับหน่วยงาน" in parent_text and (
+                "ติดต่อหน่วยงาน" in parent_text or "ข่าวประชาสัมพันธ์" in parent_text
+            ):
+                break
+            links = _collect_valid_links(parent, base_url, limit=200)
+            if 4 <= len(links) <= 200:
+                return links
+            parent = parent.parent
+    return []
+
+
 def crawl_download_menu(session, base_url: str):
     print(f"[ขั้นที่ 1] กำลังดึงเมนูและเมนูย่อยภายใต้ '{TARGET_MENU_NAME}' ...", flush=True)
     resp = session.get(base_url, timeout=PAGE_TIMEOUT)
@@ -301,30 +391,15 @@ def crawl_download_menu(session, base_url: str):
 
     soup = BeautifulSoup(resp.text, "html.parser")
 
-    candidates = []
-    for el in soup.find_all(["a", "button", "span", "div", "li"]):
-        txt = el.get_text(" ", strip=True)
-        if txt == TARGET_MENU_NAME or (
-            TARGET_MENU_NAME in txt and len(txt) <= len(TARGET_MENU_NAME) + 10
-        ):
-            candidates.append(el)
-
     raw_links = []
-    for el in candidates:
-        parent = el.parent
-        for _ in range(4):
-            if not parent:
-                break
-            parent_text = parent.get_text(" ", strip=True)
-            if "เกี่ยวกับหน่วยงาน" in parent_text and "ข่าวประชาสัมพันธ์" in parent_text:
-                break
-            links = _collect_valid_links(parent, base_url, limit=200)
-            if 4 <= len(links) <= 200:
-                raw_links = links
-                break
-            parent = parent.parent
+    nav_scopes = soup.find_all(["nav", "header"])
+    for scope in nav_scopes:
+        raw_links = _find_menu_links_in_scope(scope, base_url)
         if raw_links:
             break
+
+    if not raw_links:
+        raw_links = _find_menu_links_in_scope(soup, base_url)
 
     if not raw_links:
         for a in soup.find_all("a", href=True):
@@ -341,13 +416,18 @@ def crawl_download_menu(session, base_url: str):
                     )
                     break
 
-    filtered_links = [
-        item
-        for item in raw_links
-        if REQUIRED_DOMAIN_KEYWORD in (item["domain"] or "").lower()
-    ]
+    filtered_links = []
+    skipped_non_doc = 0
+    for item in raw_links:
+        if REQUIRED_DOMAIN_KEYWORD not in (item["domain"] or "").lower():
+            continue
+        if is_non_document_url(item["url"], item["name"]):
+            skipped_non_doc += 1
+            continue
+        filtered_links.append(item)
+
     print(
-        f"พบในเมนู '{TARGET_MENU_NAME}' ทั้งหมด {len(raw_links)} รายการ -> เฉพาะโดเมน '{REQUIRED_DOMAIN_KEYWORD}' เหลือ {len(filtered_links)} รายการ",
+        f"พบในเมนู '{TARGET_MENU_NAME}' ทั้งหมด {len(raw_links)} รายการ -> เฉพาะโดเมน '{REQUIRED_DOMAIN_KEYWORD}' เหลือ {len(filtered_links)} รายการ (ข้ามหน้าแบบสอบถาม/โพล {skipped_non_doc} รายการ)",
         flush=True,
     )
     return filtered_links
@@ -402,19 +482,15 @@ def extract_main_content(soup: BeautifulSoup):
 
 
 def infer_file_label(a_tag, fallback_url: str, fallback_page_name: str = ""):
-    """ดึงชื่อเอกสารจริงของปุ่มดาวน์โหลดอย่างละเอียด ลดโอกาสขึ้นแค่รหัสตัวเลข"""
-    # 1. ลองดูจาก attribute ของแท็ก <a> เองก่อน (เช่น title / aria-label)
     for attr in ("title", "aria-label", "data-title", "data-original-title"):
         val = clean_document_title(a_tag.get(attr) or "")
         if len(val) >= 4 and val.lower() not in GENERIC_BUTTON_TEXTS:
             return val[:160]
 
-    # 2. ลองดูข้อความในแท็ก <a> เอง
     direct_text = clean_document_title(a_tag.get_text(" ", strip=True))
     if len(direct_text) >= 4 and direct_text.lower() not in GENERIC_BUTTON_TEXTS:
         return direct_text[:160]
 
-    # 3. ถ้าปุ่มอยู่ในแถวตาราง <tr> ให้ดึงข้อความจากคอลัมน์อื่นในแถวเดียวกัน
     tr = a_tag.find_parent("tr")
     if tr:
         cell_texts = []
@@ -429,40 +505,36 @@ def infer_file_label(a_tag, fallback_url: str, fallback_page_name: str = ""):
             if len(best) >= 3:
                 return best[:160]
 
-    # 4. ไล่ขึ้นไปหาการ์ด/กล่องแถวที่ห่อปุ่มนี้อยู่ (ไม่ไต่เกินกล่องที่มีลิงก์ไฟล์หลายตัวเกินไป)
     parent = a_tag.parent
     for _ in range(4):
         if not parent or parent.name in ("body", "main", "html"):
             break
 
-        # หยุดถ้ากล่องนี้ห่อลิงก์เยอะเกิน (แปลว่าขึ้นไปถึงกล่องรวมทั้งหน้าแล้ว)
         a_count = len(parent.find_all("a", href=True))
         if a_count > 4:
             break
 
-        # หาแท็กหัวข้อ/ชื่อไฟล์ภายในกล่องนี้ก่อน
-        for sub in parent.find_all(["h1", "h2", "h3", "h4", "h5", "h6", "strong", "b", "p", "span", "div"], limit=15):
+        for sub in parent.find_all(
+            ["h1", "h2", "h3", "h4", "h5", "h6", "strong", "b", "p", "span", "div"], limit=15
+        ):
             if sub == a_tag or a_tag in sub.parents:
                 continue
             cand = clean_document_title(sub.get_text(" ", strip=True))
             if 5 <= len(cand) <= 220 and cand.lower() not in GENERIC_BUTTON_TEXTS:
                 return cand[:160]
 
-        # ถ้าไม่เจอแท็กย่อย ใช้ข้อความรวมทั้งแถวหลังตัดคำปุ่มและขนาดไฟล์
         row_cleaned = clean_document_title(parent.get_text(" ", strip=True))
         if len(row_cleaned) >= 5 and row_cleaned.lower() not in GENERIC_BUTTON_TEXTS:
             return row_cleaned[:160]
 
         parent = parent.parent
 
-    # 5. ลองดูข้อความ/หัวข้อก่อนหน้าปุ่มนี้ในระดับเดียวกัน
     prev = a_tag.find_previous(["h1", "h2", "h3", "h4", "h5", "strong", "p", "li", "td"])
     if prev:
         prev_txt = clean_document_title(prev.get_text(" ", strip=True))
         if 4 <= len(prev_txt) <= 200:
             return prev_txt[:160]
 
-    # 6. ท้ายสุดใช้ชื่อไฟล์จาก URL (ถ้าเป็นตัวเลขล้วน ให้แปะชื่อหน้าช่วยระบุด้วย)
     ref = get_url_file_ref(fallback_url)
     if ref and not ref.isdigit():
         return ref[:160]
@@ -472,7 +544,6 @@ def infer_file_label(a_tag, fallback_url: str, fallback_page_name: str = ""):
 
 
 def inspect_pdf_pages(content_bytes: bytes):
-    """เปิดไฟล์ PDF และตรวจโครงสร้างหน้า 1 (รองรับเอกสาร 1 หน้าและไฟล์ปิดสิทธิ์/ความลับ)"""
     if b"%PDF" not in content_bytes[:1024]:
         return (
             False,
@@ -503,11 +574,9 @@ def inspect_pdf_pages(content_bytes: bytes):
         if num_pages < 1:
             return False, "ไฟล์ PDF ไม่มีหน้าเอกสาร", "เปิดโครงสร้างไฟล์ได้แต่พบ 0 หน้า (ไฟล์ว่างเปล่า)"
 
-        # ตรวจหน้า 1 เป็นหลัก (เอกสาร 1 หน้า เช่น เอกสารที่ปิดหน้าถัดไปไว้เป็นความลับ ถือว่าผ่านปกติ)
         first_page = reader.pages[0]
         _ = first_page.mediabox
 
-        # ถ้ามีหน้า 2 ขึ้นไป เช็กโครงสร้างหน้า 2 เพิ่มเติมแบบปลอดภัย (ไม่บังคับว่าต้องมีหน้า 2)
         if num_pages >= 2:
             try:
                 _ = reader.pages[1].mediabox
@@ -530,11 +599,8 @@ def inspect_pdf_pages(content_bytes: bytes):
 
 
 def is_html_error_page(html_bytes: bytes, final_url: str, original_url: str):
-    """แยกให้ชัดว่า HTML ที่ได้กลับมาคือ 'หน้า Error/ไฟล์หายจริง' หรือแค่ 'หน้าเว็บรายละเอียด/หน้าพรีวิวปกติ'"""
     text = html_bytes.decode("utf-8", errors="ignore")
-    lower_text = text.lower()
 
-    # กรณีโดนเด้งกลับหน้าแรกทั้งที่ตั้งใจโหลดไฟล์จากโฟลเดอร์ไฟล์โดยตรง
     orig_path = urlparse(original_url).path.lower()
     final_path = urlparse(final_url).path.rstrip("/").lower()
     is_direct_storage = any(h in orig_path for h in DIRECT_STORAGE_HINTS)
@@ -549,7 +615,6 @@ def is_html_error_page(html_bytes: bytes, final_url: str, original_url: str):
         if pat in title_text or (pat in body_text and len(body_text) < 2500):
             return True, "ลิงก์ไฟล์ปลายทางเปิดไปเจอหน้าแจ้งข้อผิดพลาด (ไม่พบไฟล์เอกสาร)"
 
-    # ถ้าเป็น path เก็บไฟล์ตรงๆ (/uploads/, /web-upload/, /storage/) แต่เซิร์ฟเวอร์ดันส่ง HTML โล่งๆ กลับมา
     if is_direct_storage and len(body_text) < 80:
         return True, "ลิงก์ไฟล์โดยตรงไม่ส่งข้อมูลไฟล์กลับมา แต่คืนหน้าเว็บว่างแทน"
 
@@ -557,7 +622,6 @@ def is_html_error_page(html_bytes: bytes, final_url: str, original_url: str):
 
 
 def inspect_file_response(resp, url: str):
-    """ตรวจสอบไฟล์จาก HTTP response แบบ stream"""
     elapsed_sec = round(resp.elapsed.total_seconds(), 2)
     status = resp.status_code
 
@@ -584,7 +648,9 @@ def inspect_file_response(resp, url: str):
     cd_header = resp.headers.get("Content-Disposition") or ""
     cd_filename = parse_filename_from_cd(cd_header)
     content_length_raw = resp.headers.get("Content-Length")
-    declared_size = int(content_length_raw) if (content_length_raw and content_length_raw.isdigit()) else None
+    declared_size = (
+        int(content_length_raw) if (content_length_raw and content_length_raw.isdigit()) else None
+    )
 
     if declared_size == 0:
         return {
@@ -633,7 +699,6 @@ def inspect_file_response(resp, url: str):
         or head_lower.startswith(b"<html")
     )
 
-    # จัดการกรณีได้หน้า HTML กลับมาอย่างแม่นยำ (แยกหน้าเว็บ/หน้าพรีวิวปกติ ออกจากหน้า Error จริง)
     if looks_like_html:
         html_buf = bytearray(first_chunk)
         for chunk in iterator:
@@ -657,7 +722,6 @@ def inspect_file_response(resp, url: str):
                 "pdf_deep": False,
                 "priority": 1,
             }
-        # เป็นหน้าเว็บรายละเอียดหรือหน้าพรีวิวเอกสารที่เปิดได้ปกติ (ไม่แจ้งเตือนหลอก)
         return {
             "ok": True,
             "status": status,
@@ -672,7 +736,6 @@ def inspect_file_response(resp, url: str):
             "priority": 3,
         }
 
-    # กรณีไฟล์ PDF: เปิดตรวจหน้า 1 จริง (และหน้า 2 ถ้ามี) สำหรับไฟล์ที่ไม่เกินเพดาน
     if is_pdf:
         if b"%PDF" not in first_chunk[:1024]:
             return {
@@ -759,7 +822,6 @@ def inspect_file_response(resp, url: str):
             "priority": 3,
         }
 
-    # กรณีไฟล์ Office รุ่นใหม่ / ZIP (.docx, .xlsx, .pptx, .zip)
     if ext in (".docx", ".xlsx", ".pptx", ".zip"):
         if not first_chunk.startswith(b"PK"):
             return {
@@ -776,7 +838,6 @@ def inspect_file_response(resp, url: str):
                 "priority": 1,
             }
 
-    # กรณีไฟล์ RAR
     if ext == ".rar" and not first_chunk.startswith(b"Rar!"):
         return {
             "ok": False,
@@ -792,7 +853,6 @@ def inspect_file_response(resp, url: str):
             "priority": 1,
         }
 
-    # กรณีไฟล์ Office รุ่นเก่า (.doc, .xls, .ppt)
     if ext in (".doc", ".xls", ".ppt"):
         valid_legacy = (
             first_chunk.startswith(b"\xd0\xcf\x11\xe0")
@@ -830,7 +890,6 @@ def inspect_file_response(resp, url: str):
 
 
 def check_file_deep(session, file_item: dict):
-    """ตรวจไฟล์พร้อมส่ง Referer และลองยิงซ้ำ 1 รอบหากเจอ 500/Timeout ชั่วคราว"""
     url = file_item["url"]
     req_headers = {}
     if file_item.get("source_page_url"):
@@ -956,7 +1015,6 @@ def translate_page_error(status, err: str, url: str):
 
 
 def fetch_and_scan_page(session, page_item: dict, discover_subpages: bool = True):
-    """ตรวจหน้าเว็บ 1 หน้า + กวาดหาลิงก์ไฟล์ดาวน์โหลดและหน้ารายการย่อยข้างใน"""
     url = page_item["url"]
     req_headers = {}
     if page_item.get("parent_url"):
@@ -1017,6 +1075,7 @@ def fetch_and_scan_page(session, page_item: dict, discover_subpages: bool = True
 
             soup = BeautifulSoup(html_text, "html.parser")
             real_page_title = extract_page_title(soup, page_item["name"])
+            full_body_text = soup.body.get_text(" ", strip=True) if soup.body else ""
             main_area = extract_main_content(soup)
 
             found_files = []
@@ -1067,20 +1126,30 @@ def fetch_and_scan_page(session, page_item: dict, discover_subpages: bool = True
                         }
                     )
 
-            # ใส่เลขลำดับไฟล์ในหน้านี้ เพื่อให้คนเปิดเข้าไปหาปุ่มดาวน์โหลดเจอทันที
             total_in_page = len(found_files)
             for idx_in_page, f in enumerate(found_files, start=1):
                 f["position_text"] = f"ไฟล์ที่ {idx_in_page} จาก {total_in_page} ไฟล์ในหน้านี้"
 
             clean_text = main_area.get_text(" ", strip=True)
-            if len(clean_text) < 20 and not found_files and not found_subpages:
+            has_interactive_or_media = bool(
+                main_area.find(
+                    ["form", "input", "select", "textarea", "iframe", "embed", "object", "img", "table"]
+                )
+            )
+            if (
+                len(clean_text) < 20
+                and len(full_body_text) < 80
+                and not found_files
+                and not found_subpages
+                and not has_interactive_or_media
+            ):
                 return {
                     "kind": "page",
                     "ok": False,
                     "status": status,
                     "elapsed_sec": elapsed_sec,
                     "tag": "หน้าเว็บว่างเปล่า",
-                    "reason": "หน้าเว็บเปิดติดแต่ไม่พบเนื้อหาหรือรายการเอกสารข้างในเลย",
+                    "reason": "หน้าเว็บเปิดติดแต่ไม่พบเนื้อหา ฟอร์ม หรือรายการเอกสารข้างในเลย",
                     "tip": "เปิดตรวจหน้าเว็บว่าข้อมูลหายหรือยังไม่ได้ลงประกาศเอกสาร",
                     "priority": 2,
                     "subpages": [],
@@ -1157,7 +1226,7 @@ def summarize_speed(avg_sec):
     if avg_sec is None:
         return "ไม่สามารถวัดได้", "#64748b", "ไม่มีข้อมูลความเร็ว"
     if avg_sec < 1.5:
-        return "ตอบสนองเร็วมาก", "#059669", f"เฉลี่ย {avg_sec:.2f} วินาที"
+        return "ตอบสนองเร็วมาก", "#008253", f"เฉลี่ย {avg_sec:.2f} วินาที"
     if avg_sec < 3.5:
         return "ตอบสนองปกติ", "#0284c7", f"เฉลี่ย {avg_sec:.2f} วินาที"
     return "โหลดค่อนข้างช้า", "#d97706", f"เฉลี่ย {avg_sec:.2f} วินาที"
@@ -1174,6 +1243,7 @@ def build_email_html(
     issue_items: list,
     min_ssl_days,
     avg_sec,
+    has_logo: bool = False,
 ):
     total_checked = total_pages + total_files
     total_ok = ok_pages + ok_files
@@ -1184,24 +1254,23 @@ def build_email_html(
     if health_pct > 0 and bar_width < 4:
         bar_width = 4
 
+    # ธีมขาว-เขียว กรมอนามัย (Department of Health Theme)
     if all_good:
-        hero_bg_fallback = "#0f172a"
-        hero_bg_gradient = "linear-gradient(135deg, #0f172a 0%, #0f4c5c 55%, #115e59 100%)"
-        pill_bg = "rgba(16, 185, 129, 0.22)"
-        pill_border = "rgba(52, 211, 153, 0.45)"
-        pill_dot = "#34d399"
+        pill_bg = "#e6f7ef"
+        pill_border = "#a7f3d0"
+        pill_text_color = "#065f46"
+        pill_dot = "#059669"
         pill_text = "สถานะปกติทั้งหมด"
-        bar_fill = "#34d399"
-        pct_color = "#6ee7b7"
+        bar_fill = "#6ee7b7"
+        pct_color = "#ffffff"
     else:
-        hero_bg_fallback = "#1e1b2e"
-        hero_bg_gradient = "linear-gradient(135deg, #0f172a 0%, #4c1d24 60%, #7f1d1d 100%)"
-        pill_bg = "rgba(244, 63, 94, 0.24)"
-        pill_border = "rgba(251, 113, 133, 0.5)"
-        pill_dot = "#fb7185"
+        pill_bg = "#fef2f2"
+        pill_border = "#fecaca"
+        pill_text_color = "#b91c1c"
+        pill_dot = "#dc2626"
         pill_text = f"ต้องตรวจสอบ {issue_count} จุด"
-        bar_fill = "#fbbf24" if health_pct >= 80 else "#fb7185"
-        pct_color = "#fde68a" if health_pct >= 80 else "#fda4af"
+        bar_fill = "#fde047" if health_pct >= 80 else "#fca5a5"
+        pct_color = "#fef9c3" if health_pct >= 80 else "#fecaca"
 
     speed_label, speed_dot, speed_sub = summarize_speed(avg_sec)
 
@@ -1215,8 +1284,17 @@ def build_email_html(
         ssl_sub = f"เหลือ {min_ssl_days} วัน • ควรต่ออายุ"
     else:
         ssl_label = "ปลอดภัยปกติ"
-        ssl_dot = "#059669"
+        ssl_dot = "#008253"
         ssl_sub = f"ใช้งานได้อีก {min_ssl_days} วัน"
+
+    logo_cell_html = ""
+    if has_logo:
+        logo_cell_html = """
+          <td width="68" valign="middle" style="padding-right:14px;">
+            <img src="cid:planning_logo" alt="กองแผนงาน กรมอนามัย" width="60" height="60"
+                 style="display:block; width:60px; height:60px; border-radius:50%; border:2px solid #d1fae5; background:#ffffff;" />
+          </td>
+        """
 
     if issue_items:
         shown_issues = issue_items[:MAX_ISSUES_IN_EMAIL]
@@ -1224,8 +1302,8 @@ def build_email_html(
         cards = []
         for idx, item in enumerate(shown_issues, start=1):
             is_file = item["item_type"] == "file"
-            type_badge_bg = "#ede9fe" if is_file else "#e0f2fe"
-            type_badge_color = "#6d28d9" if is_file else "#0369a1"
+            type_badge_bg = "#e6f7ef" if is_file else "#e0f2fe"
+            type_badge_color = "#006b42" if is_file else "#0369a1"
             type_label = "ไฟล์เอกสาร" if is_file else "หน้าเว็บ"
 
             safe_tag = html.escape(item["tag"])
@@ -1235,58 +1313,61 @@ def build_email_html(
             safe_url = html.escape(item["url"], quote=True)
             safe_url_text = html.escape(item["url"])
 
-            # กล่องระบุพิกัดไฟล์อย่างละเอียด (เมนู > หน้าเว็บ > ตำแหน่งไฟล์ > ชื่อ/รหัสไฟล์ > URL เต็ม)
             loc_rows = []
             if item.get("menu_name") and item.get("menu_name") != item.get("source_page_name"):
                 loc_rows.append(
-                    f"<div><strong style='color:#334155;'>หมวดเมนู:</strong> {html.escape(item['menu_name'])}</div>"
+                    f"<div><strong style='color:#064e3b;'>หมวดเมนู:</strong> {html.escape(item['menu_name'])}</div>"
                 )
             if item.get("source_page_name"):
                 loc_rows.append(
-                    f"<div><strong style='color:#334155;'>อยู่ในหน้าเว็บ:</strong> {html.escape(item['source_page_name'])}</div>"
+                    f"<div><strong style='color:#064e3b;'>อยู่ในหน้าเว็บ:</strong> {html.escape(item['source_page_name'])}</div>"
                 )
             if item.get("position_text"):
-                pos_extra = f" &bull; รหัส/ชื่อไฟล์ท้ายลิงก์: <code>{html.escape(item['file_ref'])}</code>" if item.get("file_ref") else ""
+                pos_extra = (
+                    f" &bull; รหัส/ชื่อไฟล์ท้ายลิงก์: <code>{html.escape(item['file_ref'])}</code>"
+                    if item.get("file_ref")
+                    else ""
+                )
                 loc_rows.append(
-                    f"<div><strong style='color:#334155;'>ตำแหน่งในหน้า:</strong> {html.escape(item['position_text'])}{pos_extra}</div>"
+                    f"<div><strong style='color:#064e3b;'>ตำแหน่งในหน้า:</strong> {html.escape(item['position_text'])}{pos_extra}</div>"
                 )
             elif item.get("file_ref") and is_file:
                 loc_rows.append(
-                    f"<div><strong style='color:#334155;'>รหัส/ชื่อไฟล์:</strong> <code>{html.escape(item['file_ref'])}</code></div>"
+                    f"<div><strong style='color:#064e3b;'>รหัส/ชื่อไฟล์:</strong> <code>{html.escape(item['file_ref'])}</code></div>"
                 )
             loc_rows.append(
-                f"<div style='margin-top:4px; font-size:11px; color:#64748b; word-break:break-all;'><strong style='color:#475569;'>ลิงก์:</strong> {safe_url_text}</div>"
+                f"<div style='margin-top:4px; font-size:11px; color:#64748b; word-break:break-all;'><strong style='color:#334155;'>ลิงก์:</strong> {safe_url_text}</div>"
             )
 
             location_box_html = f"""
-              <div style="background:#f8fafc; border:1px solid #e2e8f0; border-radius:10px; padding:10px 12px; font-size:12.5px; color:#475569; line-height:1.65; margin-bottom:11px;">
+              <div style="background:#f6fbf8; border:1px solid #d9efe3; border-radius:10px; padding:10px 12px; font-size:12.5px; color:#334155; line-height:1.65; margin-bottom:11px;">
                 {''.join(loc_rows)}
               </div>
             """
 
             buttons_html = f"""
-              <a href="{safe_url}" target="_blank" style="display:inline-block; background:#0f172a; color:#ffffff; text-decoration:none; font-size:13px; font-weight:600; padding:8px 14px; border-radius:9px; margin-right:8px; margin-bottom:6px;">
+              <a href="{safe_url}" target="_blank" style="display:inline-block; background:#007a4d; color:#ffffff; text-decoration:none; font-size:13px; font-weight:600; padding:8px 15px; border-radius:9px; margin-right:8px; margin-bottom:6px;">
                 {"ทดสอบลิงก์ไฟล์" if is_file else "เปิดตรวจหน้าเว็บ"} &#8594;
               </a>
             """
             if is_file and item.get("source_page_url"):
                 safe_src_url = html.escape(item["source_page_url"], quote=True)
                 buttons_html += f"""
-                  <a href="{safe_src_url}" target="_blank" style="display:inline-block; background:#ffffff; border:1px solid #cbd5e1; color:#334155; text-decoration:none; font-size:13px; font-weight:600; padding:7px 13px; border-radius:9px; margin-bottom:6px;">
+                  <a href="{safe_src_url}" target="_blank" style="display:inline-block; background:#ffffff; border:1px solid #a7d7bf; color:#006b42; text-decoration:none; font-size:13px; font-weight:600; padding:7px 14px; border-radius:9px; margin-bottom:6px;">
                     เปิดหน้าเว็บที่เก็บไฟล์ &#8599;
                   </a>
                 """
 
             cards.append(
                 f"""
-                <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background:#ffffff; border:1px solid #e2e8f0; border-left:4px solid #e11d48; border-radius:14px; margin-bottom:14px;">
+                <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background:#ffffff; border:1px solid #e2e8f0; border-left:4px solid #dc2626; border-radius:14px; margin-bottom:14px;">
                   <tr>
                     <td style="padding:16px 18px;">
                       <div style="margin-bottom:8px;">
                         <span style="display:inline-block; background:{type_badge_bg}; color:{type_badge_color}; font-size:11px; font-weight:700; padding:3px 9px; border-radius:999px; margin-right:6px;">
                           {type_label}
                         </span>
-                        <span style="display:inline-block; background:#ffe4e6; color:#be123c; font-size:11px; font-weight:700; padding:3px 10px; border-radius:999px;">
+                        <span style="display:inline-block; background:#fee2e2; color:#b91c1c; font-size:11px; font-weight:700; padding:3px 10px; border-radius:999px;">
                           &#9679; {safe_tag}
                         </span>
                       </div>
@@ -1319,7 +1400,7 @@ def build_email_html(
             <div style="margin-top:24px;">
               <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="margin-bottom:12px;">
                 <tr>
-                  <td style="font-size:15px; font-weight:700; color:#0f172a;">
+                  <td style="font-size:15px; font-weight:700; color:#064e3b;">
                     รายการที่ควรตรวจสอบ (เรียงตามความสำคัญ)
                   </td>
                   <td align="right">
@@ -1335,10 +1416,10 @@ def build_email_html(
         """
     else:
         issue_section_html = f"""
-            <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="margin-top:22px; background:#ecfdf5; border:1px solid #a7f3d0; border-radius:16px;">
+            <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="margin-top:22px; background:#f0fdf7; border:1px solid #a7f3d0; border-radius:16px;">
               <tr>
                 <td align="center" style="padding:26px 20px;">
-                  <div style="width:46px; height:46px; line-height:46px; border-radius:999px; background:#10b981; color:#ffffff; font-size:22px; font-weight:700; text-align:center; margin:0 auto 12px auto;">
+                  <div style="width:46px; height:46px; line-height:46px; border-radius:999px; background:#008253; color:#ffffff; font-size:22px; font-weight:700; text-align:center; margin:0 auto 12px auto;">
                     &#10003;
                   </div>
                   <div style="font-size:17px; font-weight:700; color:#065f46; margin-bottom:6px;">
@@ -1355,10 +1436,10 @@ def build_email_html(
     normal_note_html = ""
     if total_ok > 0 and issue_count > 0:
         normal_note_html = f"""
-            <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="margin-top:6px; background:#f0fdf4; border:1px solid #bbf7d0; border-radius:12px;">
+            <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="margin-top:6px; background:#f0fdf7; border:1px solid #a7f3d0; border-radius:12px;">
               <tr>
-                <td style="padding:13px 16px; font-size:14px; color:#166534;">
-                  <span style="display:inline-block; width:20px; height:20px; line-height:20px; text-align:center; border-radius:999px; background:#16a34a; color:#ffffff; font-size:12px; font-weight:700; margin-right:8px; vertical-align:middle;">&#10003;</span>
+                <td style="padding:13px 16px; font-size:14px; color:#065f46;">
+                  <span style="display:inline-block; width:20px; height:20px; line-height:20px; text-align:center; border-radius:999px; background:#008253; color:#ffffff; font-size:12px; font-weight:700; margin-right:8px; vertical-align:middle;">&#10003;</span>
                   <span style="vertical-align:middle;">หน้าเว็บอีก <strong>{ok_pages} หน้า</strong> และไฟล์เอกสารอีก <strong>{ok_files} ไฟล์</strong> เปิดใช้งานได้ตามปกติทั้งหมด</span>
                 </td>
               </tr>
@@ -1371,9 +1452,9 @@ def build_email_html(
         else "ตรวจหัวไฟล์และขนาดไฟล์ทั้งหมด (เพิ่ม pypdf เพื่อเปิดตรวจโครงสร้าง PDF)"
     )
 
-    issue_num_color = "#e11d48" if issue_count > 0 else "#64748b"
-    issue_card_bg = "#fff1f2" if issue_count > 0 else "#f8fafc"
-    issue_card_border = "#fecdd3" if issue_count > 0 else "#e2e8f0"
+    issue_num_color = "#dc2626" if issue_count > 0 else "#008253"
+    issue_card_bg = "#fef2f2" if issue_count > 0 else "#f6fbf8"
+    issue_card_border = "#fecaca" if issue_count > 0 else "#d1fae5"
     safe_base_url = html.escape(BASE_URL, quote=True)
 
     return f"""<!DOCTYPE html>
@@ -1382,56 +1463,65 @@ def build_email_html(
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
 </head>
-<body style="margin:0; padding:0; background-color:#eef2f6; font-family:'Sarabun','Segoe UI',Tahoma,Arial,sans-serif; color:#0f172a;">
-  <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background-color:#eef2f6; padding:24px 12px;">
+<body style="margin:0; padding:0; background-color:#edf5f0; font-family:'Sarabun','Segoe UI',Tahoma,Arial,sans-serif; color:#0f172a;">
+  <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background-color:#edf5f0; padding:24px 12px;">
     <tr>
       <td align="center">
-        <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width:640px; background:#ffffff; border-radius:20px; overflow:hidden; border:1px solid #dbe2ea;">
+        <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width:640px; background:#ffffff; border-radius:20px; overflow:hidden; border:1px solid #cce7d8;">
           
-          <!-- HERO HEADER -->
+          <!-- TOP ANAMAI GREEN ACCENT BAR -->
           <tr>
-            <td style="background-color:{hero_bg_fallback}; background-image:{hero_bg_gradient}; padding:26px 26px 24px 26px; color:#ffffff;">
+            <td style="background-color:#007a4d; background-image:linear-gradient(90deg, #006640 0%, #008f5a 65%, #34d399 100%); height:7px; line-height:7px; font-size:1px;">
+              &nbsp;
+            </td>
+          </tr>
+
+          <!-- WHITE OFFICIAL HEADER WITH TOP-LEFT LOGO -->
+          <tr>
+            <td style="background:#ffffff; padding:22px 26px 18px 26px; border-bottom:1px solid #e2f1e8;">
               <table role="presentation" width="100%" cellspacing="0" cellpadding="0">
                 <tr>
-                  <td style="font-size:11px; font-weight:700; letter-spacing:1.2px; color:#cbd5e1; text-transform:uppercase;">
-                    ANAMAI PLANNING &bull; DEEP AUDIT
+                  {logo_cell_html}
+                  <td valign="middle">
+                    <div style="font-size:12px; font-weight:700; color:#007a4d; letter-spacing:0.3px;">
+                      กองแผนงาน กรมอนามัย &bull; กระทรวงสาธารณสุข
+                    </div>
+                    <div style="font-size:21px; font-weight:700; color:#0f172a; line-height:1.3; margin-top:2px;">
+                      รายงานตรวจเว็บและไฟล์เอกสาร
+                    </div>
+                    <div style="font-size:13px; color:#64748b; margin-top:4px; line-height:1.45;">
+                      เมนู &ldquo;{html.escape(TARGET_MENU_NAME)}&rdquo; (เจาะลึก 3 ชั้น) &bull; {html.escape(date_th)} เวลา {html.escape(time_th)}
+                    </div>
                   </td>
-                  <td align="right">
-                    <span style="display:inline-block; background:{pill_bg}; border:1px solid {pill_border}; color:#ffffff; font-size:12px; font-weight:700; padding:4px 12px; border-radius:999px;">
+                  <td valign="top" align="right" style="padding-left:10px; white-space:nowrap;">
+                    <span style="display:inline-block; background:{pill_bg}; border:1px solid {pill_border}; color:{pill_text_color}; font-size:12px; font-weight:700; padding:5px 12px; border-radius:999px;">
                       <span style="color:{pill_dot};">&#9679;</span>&nbsp;{pill_text}
                     </span>
                   </td>
                 </tr>
               </table>
 
-              <div style="font-size:23px; font-weight:700; line-height:1.3; margin-top:14px; color:#ffffff;">
-                รายงานตรวจเว็บและไฟล์เอกสาร
-              </div>
-              <div style="font-size:14px; color:#e2e8f0; margin-top:6px; line-height:1.5;">
-                เมนู &ldquo;{html.escape(TARGET_MENU_NAME)}&rdquo; (เจาะลึก 3 ชั้น) &bull; {html.escape(date_th)} เวลา {html.escape(time_th)}
-              </div>
-
-              <!-- HEALTH SCORE GLASS WIDGET -->
-              <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="margin-top:18px; background:rgba(255,255,255,0.09); border:1px solid rgba(255,255,255,0.16); border-radius:14px;">
+              <!-- ANAMAI GREEN HEALTH SCORE BANNER -->
+              <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="margin-top:18px; background-color:#007a4d; background-image:linear-gradient(135deg, #006640 0%, #008253 58%, #059669 100%); border-radius:15px;">
                 <tr>
-                  <td style="padding:14px 16px;">
+                  <td style="padding:16px 18px; color:#ffffff;">
                     <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="margin-bottom:10px;">
                       <tr>
-                        <td style="font-size:13px; color:#e2e8f0; font-weight:600;">
-                          ความพร้อมใช้งานรวม (หน้าเว็บ + ไฟล์)
+                        <td style="font-size:13px; color:#e6f7ef; font-weight:600;">
+                          ความพร้อมใช้งานรวม (หน้าเว็บ + ไฟล์เอกสาร)
                         </td>
-                        <td align="right" style="font-size:20px; font-weight:700; color:{pct_color};">
+                        <td align="right" style="font-size:22px; font-weight:700; color:{pct_color};">
                           {health_pct}%
                         </td>
                       </tr>
                     </table>
-                    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background:rgba(255,255,255,0.18); border-radius:999px; overflow:hidden;">
+                    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background:rgba(255,255,255,0.22); border-radius:999px; overflow:hidden;">
                       <tr>
                         <td width="{bar_width}%" style="background:{bar_fill}; height:8px; line-height:8px; font-size:1px; border-radius:999px;">&nbsp;</td>
                         <td width="{100 - bar_width}%" style="height:8px; line-height:8px; font-size:1px;">&nbsp;</td>
                       </tr>
                     </table>
-                    <div style="font-size:11px; color:#cbd5e1; margin-top:9px;">
+                    <div style="font-size:11.5px; color:#d1fae5; margin-top:9px;">
                       {html.escape(deep_badge_text)}
                     </div>
                   </td>
@@ -1442,29 +1532,29 @@ def build_email_html(
 
           <!-- MAIN CONTENT -->
           <tr>
-            <td style="padding:24px 26px 26px 26px;">
+            <td style="padding:22px 26px 26px 26px; background:#ffffff;">
 
               <!-- BENTO KPI CARDS -->
               <table role="presentation" width="100%" cellspacing="0" cellpadding="0">
                 <tr>
                   <td width="33.33%" style="padding-right:6px;">
-                    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background:#f8fafc; border:1px solid #e2e8f0; border-radius:14px;">
+                    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background:#f6fbf8; border:1px solid #d5ecdf; border-radius:14px;">
                       <tr>
                         <td align="center" style="padding:15px 8px;">
-                          <div style="font-size:12px; font-weight:600; color:#64748b; margin-bottom:4px;">หน้าเว็บที่ตรวจ</div>
-                          <div style="font-size:24px; font-weight:700; color:#0f172a; line-height:1.1;">{ok_pages}/{total_pages}</div>
+                          <div style="font-size:12px; font-weight:600; color:#047857; margin-bottom:4px;">หน้าเว็บที่ตรวจ</div>
+                          <div style="font-size:24px; font-weight:700; color:#064e3b; line-height:1.1;">{ok_pages}/{total_pages}</div>
                           <div style="font-size:11px; color:#64748b; margin-top:4px;">ปกติ / ทั้งหมด</div>
                         </td>
                       </tr>
                     </table>
                   </td>
                   <td width="33.33%" style="padding:0 3px;">
-                    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background:#f0fdf4; border:1px solid #bbf7d0; border-radius:14px;">
+                    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background:#ecfdf5; border:1px solid #a7f3d0; border-radius:14px;">
                       <tr>
                         <td align="center" style="padding:15px 8px;">
-                          <div style="font-size:12px; font-weight:600; color:#15803d; margin-bottom:4px;">ไฟล์เอกสารย่อย</div>
-                          <div style="font-size:24px; font-weight:700; color:#15803d; line-height:1.1;">{ok_files}/{total_files}</div>
-                          <div style="font-size:11px; color:#16a34a; margin-top:4px;">เปิดได้ / ทั้งหมด</div>
+                          <div style="font-size:12px; font-weight:600; color:#007a4d; margin-bottom:4px;">ไฟล์เอกสารย่อย</div>
+                          <div style="font-size:24px; font-weight:700; color:#007a4d; line-height:1.1;">{ok_files}/{total_files}</div>
+                          <div style="font-size:11px; color:#059669; margin-top:4px;">เปิดได้ / ทั้งหมด</div>
                         </td>
                       </tr>
                     </table>
@@ -1487,10 +1577,10 @@ def build_email_html(
               <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="margin-top:12px;">
                 <tr>
                   <td width="50%" style="padding-right:6px;">
-                    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background:#f8fafc; border:1px solid #e2e8f0; border-radius:14px;">
+                    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background:#ffffff; border:1px solid #d5ecdf; border-radius:14px;">
                       <tr>
                         <td style="padding:13px 14px;">
-                          <div style="font-size:11px; font-weight:700; color:#64748b; margin-bottom:4px;">
+                          <div style="font-size:11px; font-weight:700; color:#047857; margin-bottom:4px;">
                             ความเร็วการตอบสนอง
                           </div>
                           <div style="font-size:14px; font-weight:700; color:#0f172a;">
@@ -1504,10 +1594,10 @@ def build_email_html(
                     </table>
                   </td>
                   <td width="50%" style="padding-left:6px;">
-                    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background:#f8fafc; border:1px solid #e2e8f0; border-radius:14px;">
+                    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background:#ffffff; border:1px solid #d5ecdf; border-radius:14px;">
                       <tr>
                         <td style="padding:13px 14px;">
-                          <div style="font-size:11px; font-weight:700; color:#64748b; margin-bottom:4px;">
+                          <div style="font-size:11px; font-weight:700; color:#047857; margin-bottom:4px;">
                             ความปลอดภัย (HTTPS)
                           </div>
                           <div style="font-size:14px; font-weight:700; color:#0f172a;">
@@ -1530,12 +1620,12 @@ def build_email_html(
 
           <!-- FOOTER -->
           <tr>
-            <td style="background:#f8fafc; border-top:1px solid #e2e8f0; padding:18px 26px; text-align:center;">
-              <a href="{safe_base_url}" target="_blank" style="display:inline-block; background:#ffffff; border:1px solid #cbd5e1; color:#334155; text-decoration:none; font-size:12px; font-weight:600; padding:7px 14px; border-radius:8px; margin-bottom:10px;">
-                เปิดหน้าหลักเว็บไซต์กองแผนงาน &#8599;
+            <td style="background:#f6fbf8; border-top:1px solid #d5ecdf; padding:18px 26px; text-align:center;">
+              <a href="{safe_base_url}" target="_blank" style="display:inline-block; background:#ffffff; border:1px solid #a7d7bf; color:#006b42; text-decoration:none; font-size:12px; font-weight:600; padding:7px 15px; border-radius:8px; margin-bottom:10px;">
+                เปิดหน้าหลักเว็บไซต์กองแผนงาน กรมอนามัย &#8599;
               </a>
-              <div style="font-size:12px; color:#94a3b8; line-height:1.6;">
-                ระบบตรวจเอกสารอัตโนมัติ &bull; เฉพาะโดเมนในความดูแลของฝ่าย (planning.anamai.moph.go.th)
+              <div style="font-size:12px; color:#64748b; line-height:1.6;">
+                ระบบตรวจเอกสารอัตโนมัติ &bull; กองแผนงาน กรมอนามัย (planning.anamai.moph.go.th)
               </div>
             </td>
           </tr>
@@ -1559,7 +1649,7 @@ def build_email_plain(
     min_ssl_days,
 ):
     lines = [
-        f"รายงานตรวจเว็บและไฟล์เอกสาร เมนู '{TARGET_MENU_NAME}'",
+        f"กองแผนงาน กรมอนามัย — รายงานตรวจเว็บและไฟล์เอกสาร เมนู '{TARGET_MENU_NAME}'",
         f"ประจำวันที่ {date_th} เวลา {time_th}",
         f"หน้าเว็บ: ปกติ {ok_pages}/{total_pages} | ไฟล์เอกสารย่อย: ปกติ {ok_files}/{total_files} | ต้องตรวจสอบ: {len(issue_items)}",
         "",
@@ -1586,26 +1676,38 @@ def build_email_plain(
     return "\n".join(lines)
 
 
-def send_morning_email(subject: str, plain_body: str, html_body: str):
+def send_morning_email(subject: str, plain_body: str, html_body: str, logo_tuple):
     sender = os.environ["GMAIL_SENDER"]
     app_password = os.environ["GMAIL_APP_PASSWORD"]
     receiver = os.environ["GMAIL_RECEIVER"]
 
-    msg = MIMEMultipart("alternative")
-    msg["Subject"] = subject
-    msg["From"] = sender
-    msg["To"] = receiver
+    msg_root = MIMEMultipart("related")
+    msg_root["Subject"] = subject
+    msg_root["From"] = sender
+    msg_root["To"] = receiver
 
-    msg.attach(MIMEText(plain_body, "plain", "utf-8"))
-    msg.attach(MIMEText(html_body, "html", "utf-8"))
+    msg_alt = MIMEMultipart("alternative")
+    msg_alt.attach(MIMEText(plain_body, "plain", "utf-8"))
+    msg_alt.attach(MIMEText(html_body, "html", "utf-8"))
+    msg_root.attach(msg_alt)
+
+    logo_bytes, logo_subtype, logo_name = logo_tuple
+    if logo_bytes:
+        img = MIMEImage(logo_bytes, _subtype=logo_subtype)
+        img.add_header("Content-ID", "<planning_logo>")
+        img.add_header("Content-Disposition", "inline", filename=logo_name)
+        msg_root.attach(img)
 
     with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=20) as server:
         server.login(sender, app_password)
-        server.send_message(msg)
+        server.send_message(msg_root)
 
 
 def main():
     session = create_session()
+    logo_tuple = load_logo_image()
+    has_logo = logo_tuple[0] is not None
+
     print(
         f"สถานะโหมดตรวจ PDF (pypdf): {'เปิดใช้งาน (ตรวจหน้า 1 และรองรับเอกสาร 1 หน้า)' if HAS_PYPDF else 'ตรวจหัวไฟล์+ขนาด'}",
         flush=True,
@@ -1843,7 +1945,6 @@ def main():
             },
         )
 
-    # เรียงปัญหาที่เสียจริง (priority 0-1) ขึ้นบนสุด ก่อนรายการแจ้งเตือนทั่วไป
     issue_items.sort(key=lambda x: (x.get("priority", 2), 0 if x["item_type"] == "file" else 1))
 
     now_th = datetime.now(TH_TZ)
@@ -1870,9 +1971,10 @@ def main():
         issue_items,
         min_ssl_days,
         avg_sec,
+        has_logo=has_logo,
     )
 
-    send_morning_email(subject, plain_body, html_body)
+    send_morning_email(subject, plain_body, html_body, logo_tuple)
     print(
         f"เสร็จสมบูรณ์! ตรวจหน้าเว็บ {ok_pages}/{total_pages} หน้า และไฟล์เอกสาร {ok_files}/{total_files} ไฟล์ (PDF ตรวจโครงสร้าง: {pdf_deep_count} ไฟล์)",
         flush=True,
