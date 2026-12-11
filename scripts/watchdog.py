@@ -8,8 +8,10 @@ import ssl
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
+from email.mime.image import MIMEImage
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
+from pathlib import Path
 from urllib.parse import unquote, urljoin, urlparse
 
 import requests
@@ -28,8 +30,31 @@ BASE_URL = "https://planning.anamai.moph.go.th/th/home"
 TARGET_MENU_NAME = "ดาวน์โหลดเอกสาร"
 REQUIRED_DOMAIN_KEYWORD = "planning"
 
-# ลิงก์โลโก้กองแผนงานจาก GitHub โดยตรง (แสดงซ้ายบนและไม่ติดแถบไฟล์แนบในหน้า Inbox)
-LOGO_URL = "https://raw.githubusercontent.com/Chanya2011/planning-watchdog/main/images.jfif"
+# (ไม่บังคับ) หากฝากรูปโลโก้เป็น .jpg หรือ .png ไว้บนเว็บสาธารณะ สามารถวาง Direct Link ตรงนี้ได้
+CUSTOM_LOGO_URL = ""
+
+# ลิงก์โลโก้ .png/.jpg ที่จะลองดึงจาก GitHub ก่อน (ไม่รองรับ .jfif เพราะ Gmail มักบล็อก)
+PUBLIC_LOGO_CANDIDATE_URLS = (
+    "https://raw.githubusercontent.com/Chanya2011/planning-watchdog/main/logo.png",
+    "https://raw.githubusercontent.com/Chanya2011/planning-watchdog/main/logo.jpg",
+    "https://raw.githubusercontent.com/Chanya2011/planning-watchdog/main/logo.jpeg",
+    "https://raw.githubusercontent.com/Chanya2011/planning-watchdog/main/assets/logo.png",
+    "https://raw.githubusercontent.com/Chanya2011/planning-watchdog/main/assets/logo.jpg",
+)
+
+# ไฟล์โลโก้ใน Repo สำหรับฝังอัตโนมัติกรณีไม่มีลิงก์สาธารณะ (รองรับ images.jfif)
+LOCAL_LOGO_CANDIDATE_PATHS = (
+    "assets/logo.png",
+    "assets/logo.jpg",
+    "assets/logo.jpeg",
+    "assets/logo.jfif",
+    "assets/images.jfif",
+    "logo.png",
+    "logo.jpg",
+    "logo.jpeg",
+    "logo.jfif",
+    "images.jfif",
+)
 
 HEADERS = {
     "User-Agent": (
@@ -160,6 +185,78 @@ THAI_MONTHS = [
 ]
 
 
+def fix_thai_typos(text: str):
+    """ซ่อมคำว่า ดาวน์โหลด กรณีข้อความต้นทางหรือการตัดคำทำให้ตัว ด หน้าหรือหลังหาย"""
+    if not text:
+        return ""
+    t = str(text)
+    t = re.sub(r"(?<![ก-ฮ])าวน์โหลด", "ดาวน์โหลด", t)
+    t = re.sub(r"(?<![ก-ฮ])าวโหลด", "ดาวน์โหลด", t)
+    t = re.sub(r"ดาวน์โหล(?![ดก-ฮ])", "ดาวน์โหลด", t)
+    t = re.sub(r"ดาวโหล(?![ดก-ฮ])", "ดาวน์โหลด", t)
+    return t
+
+
+def detect_image_subtype(data: bytes):
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "jpeg"
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        return "gif"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "webp"
+    return None
+
+
+def resolve_email_logo(session):
+    """เลือกลิงก์โลโก้สาธารณะ (.png/.jpg) ที่ Gmail โหลดได้ก่อน หากไม่พบจะฝังไฟล์โลโก้จาก Repo อัตโนมัติ"""
+    url_candidates = []
+    if CUSTOM_LOGO_URL.strip():
+        url_candidates.append(CUSTOM_LOGO_URL.strip())
+    url_candidates.extend(PUBLIC_LOGO_CANDIDATE_URLS)
+
+    for url in url_candidates:
+        try:
+            resp = session.get(url, timeout=(4, 8), allow_redirects=True)
+            ctype = (resp.headers.get("Content-Type") or "").lower()
+            if (
+                resp.status_code == 200
+                and ctype.startswith("image/")
+                and len(resp.content) > 100
+                and detect_image_subtype(resp.content) is not None
+            ):
+                print(f"ใช้โลโก้จากลิงก์สาธารณะ (ไม่ติดไฟล์แนบ): {url}", flush=True)
+                return {"mode": "url", "url": url, "bytes": None, "subtype": None}
+        except Exception:
+            continue
+
+    repo_root = Path(__file__).resolve().parent.parent
+    for root in (repo_root, Path.cwd()):
+        for rel_path in LOCAL_LOGO_CANDIDATE_PATHS:
+            candidate = root / rel_path
+            if candidate.is_file():
+                try:
+                    data = candidate.read_bytes()
+                    subtype = detect_image_subtype(data)
+                    if data and subtype:
+                        print(
+                            f"ฝังโลโก้จากไฟล์ใน Repo: {candidate} ({subtype}) — หากต้องการไม่ให้มีไอคอนแนบ ให้เปลี่ยนชื่อไฟล์บน GitHub เป็น logo.jpg",
+                            flush=True,
+                        )
+                        return {
+                            "mode": "cid",
+                            "url": "cid:planning_logo",
+                            "bytes": data,
+                            "subtype": subtype,
+                        }
+                except Exception as e:
+                    print(f"อ่านไฟล์โลโก้ {candidate} ไม่สำเร็จ: {e}", flush=True)
+
+    print("ไม่พบไฟล์โลโก้ใน Repo (จะส่งรายงานโดยไม่มีรูปโลโก้)", flush=True)
+    return {"mode": "none", "url": "", "bytes": None, "subtype": None}
+
+
 def create_session():
     session = requests.Session()
     adapter = HTTPAdapter(pool_connections=MAX_WORKERS * 2, pool_maxsize=MAX_WORKERS * 2)
@@ -248,7 +345,7 @@ def clean_document_title(text: str):
         flags=re.I,
     )
     t = re.sub(r"\s+", " ", t).strip(" -|:•/[]()")
-    return t
+    return fix_thai_typos(t)
 
 
 def is_file_link_candidate(url: str, link_text: str, a_tag=None):
@@ -301,7 +398,7 @@ def _collect_valid_links(container, base_url: str, limit: int = 200):
         if full_url in seen:
             continue
         seen.add(full_url)
-        text = a.get_text(" ", strip=True)
+        text = fix_thai_typos(a.get_text(" ", strip=True))
         name = text if text else (parsed.path or full_url)
         found.append({"name": name[:160], "url": full_url, "domain": parsed.hostname})
         if len(found) >= limit:
@@ -389,14 +486,14 @@ def extract_page_title(soup: BeautifulSoup, fallback_name: str):
     for sel in ("main h1", "article h1", ".page-title", ".detail-title", "h1", "h2"):
         el = soup.select_one(sel)
         if el:
-            txt = re.sub(r"\s+", " ", el.get_text(" ", strip=True))
+            txt = fix_thai_typos(re.sub(r"\s+", " ", el.get_text(" ", strip=True)))
             if 4 <= len(txt) <= 220 and "กรมอนามัย" != txt:
                 return txt[:180]
     if soup.title and soup.title.string:
-        t = re.sub(r"\s+", " ", soup.title.string).strip()
+        t = fix_thai_typos(re.sub(r"\s+", " ", soup.title.string).strip())
         if t and len(t) >= 4:
             return t[:180]
-    return fallback_name[:180]
+    return fix_thai_typos(fallback_name)[:180]
 
 
 def extract_main_content(soup: BeautifulSoup):
@@ -491,7 +588,7 @@ def infer_file_label(a_tag, fallback_url: str, fallback_page_name: str = ""):
     if ref and not ref.isdigit():
         return ref[:160]
     if fallback_page_name:
-        return f"ไฟล์แนบในหน้า {fallback_page_name[:110]} (รหัส {ref or '-'})"
+        return f"ไฟล์แนบในหน้า {fix_thai_typos(fallback_page_name)[:110]} (รหัส {ref or '-'})"
     return f"ไฟล์แนบรหัส {ref}" if ref else fallback_url[:140]
 
 
@@ -1033,7 +1130,7 @@ def fetch_and_scan_page(session, page_item: dict, discover_subpages: bool = True
             found_files = []
             found_subpages = []
             seen_urls = set()
-            menu_origin = page_item.get("menu_name") or page_item["name"]
+            menu_origin = fix_thai_typos(page_item.get("menu_name") or page_item["name"])
 
             for a in main_area.find_all("a", href=True):
                 raw_href = (a.get("href") or "").strip()
@@ -1067,7 +1164,7 @@ def fetch_and_scan_page(session, page_item: dict, discover_subpages: bool = True
                         else unquote(urlparse(full_url).path)[-80:]
                     )
                     if not sub_name:
-                        sub_name = link_text[:160] or full_url[:100]
+                        sub_name = fix_thai_typos(link_text)[:160] or full_url[:100]
                     found_subpages.append(
                         {
                             "name": sub_name,
@@ -1195,8 +1292,9 @@ def build_email_html(
     issue_items: list,
     min_ssl_days,
     avg_sec,
-    logo_url: str = "",
+    logo_src: str = "",
 ):
+    menu_display = fix_thai_typos(TARGET_MENU_NAME)
     total_checked = total_pages + total_files
     total_ok = ok_pages + ok_files
     issue_count = len(issue_items)
@@ -1240,12 +1338,12 @@ def build_email_html(
         ssl_sub = f"ใช้งานได้อีก {min_ssl_days} วัน"
 
     logo_cell_html = ""
-    if logo_url:
-        safe_logo_url = html.escape(logo_url, quote=True)
+    if logo_src:
+        safe_logo_src = html.escape(logo_src, quote=True)
         logo_cell_html = f"""
           <td width="68" valign="middle" style="padding-right:14px;">
-            <img src="{safe_logo_url}" alt="กองแผนงาน กรมอนามัย" width="60" height="60"
-                 style="display:block; width:60px; height:60px; object-fit:cover; border-radius:50%; border:2px solid #d1fae5; background:#ffffff;" />
+            <img src="{safe_logo_src}" alt="" width="58" height="58"
+                 style="display:block; width:58px; height:58px; border-radius:50%; border:2px solid #d1fae5; background:#ffffff;" />
           </td>
         """
 
@@ -1259,21 +1357,24 @@ def build_email_html(
             type_badge_color = "#006b42" if is_file else "#0369a1"
             type_label = "ไฟล์เอกสาร" if is_file else "หน้าเว็บ"
 
-            safe_tag = html.escape(item["tag"])
-            safe_name = html.escape(item["name"])
-            safe_reason = html.escape(item["reason"])
-            safe_tip = html.escape(item["tip"])
+            safe_tag = html.escape(fix_thai_typos(item["tag"]))
+            safe_name = html.escape(fix_thai_typos(item["name"]))
+            safe_reason = html.escape(fix_thai_typos(item["reason"]))
+            safe_tip = html.escape(fix_thai_typos(item["tip"]))
             safe_url = html.escape(item["url"], quote=True)
             safe_url_text = html.escape(item["url"])
 
+            menu_clean = fix_thai_typos(item.get("menu_name", ""))
+            source_clean = fix_thai_typos(item.get("source_page_name", ""))
+
             loc_rows = []
-            if item.get("menu_name") and item.get("menu_name") != item.get("source_page_name"):
+            if menu_clean and menu_clean != source_clean:
                 loc_rows.append(
-                    f"<div><strong style='color:#064e3b;'>หมวดเมนู:</strong> {html.escape(item['menu_name'])}</div>"
+                    f"<div><strong style='color:#064e3b;'>หมวดเมนู:</strong> {html.escape(menu_clean)}</div>"
                 )
-            if item.get("source_page_name"):
+            if source_clean:
                 loc_rows.append(
-                    f"<div><strong style='color:#064e3b;'>อยู่ในหน้าเว็บ:</strong> {html.escape(item['source_page_name'])}</div>"
+                    f"<div><strong style='color:#064e3b;'>อยู่ในหน้าเว็บ:</strong> {html.escape(source_clean)}</div>"
                 )
             if item.get("position_text"):
                 pos_extra = (
@@ -1416,12 +1517,12 @@ def build_email_html(
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
 </head>
-<body style="margin:0; padding:0; background-color:#edf5f0; font-family:'Sarabun','Segoe UI',Tahoma,Arial,sans-serif; color:#0f172a;">
+<body style="margin:0; padding:0; background-color:#edf5f0; font-family:Tahoma,'Segoe UI','Leelawadee UI',Arial,sans-serif; color:#0f172a;">
   <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background-color:#edf5f0; padding:24px 12px;">
     <tr>
       <td align="center">
         <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width:640px; background:#ffffff; border-radius:20px; overflow:hidden; border:1px solid #cce7d8;">
-          
+
           <!-- TOP ANAMAI GREEN ACCENT BAR -->
           <tr>
             <td style="background-color:#007a4d; background-image:linear-gradient(90deg, #006640 0%, #008f5a 65%, #34d399 100%); height:7px; line-height:7px; font-size:1px;">
@@ -1436,10 +1537,10 @@ def build_email_html(
                 <tr>
                   {logo_cell_html}
                   <td valign="middle">
-                    <div style="font-size:12px; font-weight:700; color:#007a4d; letter-spacing:0.3px;">
+                    <div style="font-size:12px; font-weight:700; color:#007a4d;">
                       กองแผนงาน กรมอนามัย &bull; กระทรวงสาธารณสุข
                     </div>
-                    <div style="font-size:21px; font-weight:700; color:#0f172a; line-height:1.3; margin-top:2px;">
+                    <div style="font-size:20px; font-weight:700; color:#0f172a; line-height:1.35; margin-top:2px;">
                       รายงานตรวจเว็บและไฟล์เอกสาร
                     </div>
                   </td>
@@ -1451,8 +1552,8 @@ def build_email_html(
                 </tr>
               </table>
 
-              <div style="font-size:13px; color:#475569; margin-top:10px; line-height:1.5;">
-                เมนู: <strong style="color:#065f46;">{html.escape(TARGET_MENU_NAME)}</strong> (เจาะลึก 3 ชั้น) &bull; {html.escape(date_th)} เวลา {html.escape(time_th)}
+              <div style="font-size:13px; color:#475569; margin-top:12px; line-height:1.6;">
+                เมนู: <strong style="color:#065f46;">{html.escape(menu_display)}</strong> (เจาะลึก 3 ชั้น) &bull; {html.escape(date_th)} เวลา {html.escape(time_th)}
               </div>
 
               <!-- ANAMAI GREEN HEALTH SCORE BANNER -->
@@ -1602,8 +1703,9 @@ def build_email_plain(
     issue_items: list,
     min_ssl_days,
 ):
+    menu_display = fix_thai_typos(TARGET_MENU_NAME)
     lines = [
-        f"กองแผนงาน กรมอนามัย — รายงานตรวจเว็บและไฟล์เอกสาร เมนู: {TARGET_MENU_NAME}",
+        f"กองแผนงาน กรมอนามัย — รายงานตรวจเว็บและไฟล์เอกสาร เมนู: {menu_display}",
         f"ประจำวันที่ {date_th} เวลา {time_th}",
         f"หน้าเว็บ: ปกติ {ok_pages}/{total_pages} | ไฟล์เอกสารย่อย: ปกติ {ok_files}/{total_files} | ต้องตรวจสอบ: {len(issue_items)}",
         "",
@@ -1612,14 +1714,14 @@ def build_email_plain(
         lines.append("รายการที่ควรตรวจสอบ:")
         for idx, item in enumerate(issue_items, start=1):
             label = "ไฟล์" if item["item_type"] == "file" else "หน้าเว็บ"
-            lines.append(f"{idx}. [{label} | {item['tag']}] {item['name']}")
+            lines.append(f"{idx}. [{label} | {fix_thai_typos(item['tag'])}] {fix_thai_typos(item['name'])}")
             if item.get("menu_name"):
-                lines.append(f"   หมวดเมนู: {item['menu_name']}")
+                lines.append(f"   หมวดเมนู: {fix_thai_typos(item['menu_name'])}")
             if item.get("source_page_name"):
-                lines.append(f"   อยู่ในหน้า: {item['source_page_name']}")
+                lines.append(f"   อยู่ในหน้า: {fix_thai_typos(item['source_page_name'])}")
             if item.get("position_text"):
                 lines.append(f"   ตำแหน่ง: {item['position_text']} (รหัส: {item.get('file_ref', '-')})")
-            lines.append(f"   สาเหตุ: {item['reason']}")
+            lines.append(f"   สาเหตุ: {fix_thai_typos(item['reason'])}")
             lines.append(f"   ลิงก์: {item['url']}")
     else:
         lines.append("หน้าเว็บและไฟล์เอกสารทั้งหมดพร้อมใช้งาน 100%")
@@ -1630,18 +1732,35 @@ def build_email_plain(
     return "\n".join(lines)
 
 
-def send_morning_email(subject: str, plain_body: str, html_body: str):
+def send_morning_email(subject: str, plain_body: str, html_body: str, logo_info: dict):
     sender = os.environ["GMAIL_SENDER"]
     app_password = os.environ["GMAIL_APP_PASSWORD"]
     receiver = os.environ["GMAIL_RECEIVER"]
 
-    msg = MIMEMultipart("alternative")
-    msg["Subject"] = subject
-    msg["From"] = sender
-    msg["To"] = receiver
+    if logo_info.get("mode") == "cid" and logo_info.get("bytes"):
+        msg = MIMEMultipart("related")
+        msg["Subject"] = subject
+        msg["From"] = sender
+        msg["To"] = receiver
 
-    msg.attach(MIMEText(plain_body, "plain", "utf-8"))
-    msg.attach(MIMEText(html_body, "html", "utf-8"))
+        msg_alt = MIMEMultipart("alternative")
+        msg_alt.attach(MIMEText(plain_body, "plain", "utf-8"))
+        msg_alt.attach(MIMEText(html_body, "html", "utf-8"))
+        msg.attach(msg_alt)
+
+        img = MIMEImage(logo_info["bytes"], _subtype=logo_info["subtype"])
+        img.add_header("Content-ID", "<planning_logo>")
+        img.add_header("X-Attachment-Id", "planning_logo")
+        img.add_header("Content-Disposition", "inline")
+        msg.attach(img)
+    else:
+        msg = MIMEMultipart("alternative")
+        msg["Subject"] = subject
+        msg["From"] = sender
+        msg["To"] = receiver
+
+        msg.attach(MIMEText(plain_body, "plain", "utf-8"))
+        msg.attach(MIMEText(html_body, "html", "utf-8"))
 
     with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=20) as server:
         server.login(sender, app_password)
@@ -1650,6 +1769,7 @@ def send_morning_email(subject: str, plain_body: str, html_body: str):
 
 def main():
     session = create_session()
+    logo_info = resolve_email_logo(session)
 
     print(
         f"สถานะโหมดตรวจ PDF (pypdf): {'เปิดใช้งาน (ตรวจหน้า 1 และรองรับเอกสาร 1 หน้า)' if HAS_PYPDF else 'ตรวจหัวไฟล์+ขนาด'}",
@@ -1715,7 +1835,7 @@ def main():
                     issue_items.append(
                         {
                             "item_type": "file",
-                            "name": res.get("cd_filename") or item["name"],
+                            "name": fix_thai_typos(res.get("cd_filename") or item["name"]),
                             "url": item["url"],
                             "file_ref": get_url_file_ref(item["url"]),
                             "menu_name": f"เมนู {TARGET_MENU_NAME}",
@@ -1744,7 +1864,7 @@ def main():
                     issue_items.append(
                         {
                             "item_type": "page",
-                            "name": item["name"],
+                            "name": fix_thai_typos(item["name"]),
                             "url": item["url"],
                             "file_ref": "",
                             "menu_name": f"เมนู {TARGET_MENU_NAME}",
@@ -1781,11 +1901,11 @@ def main():
                     issue_items.append(
                         {
                             "item_type": "file",
-                            "name": res.get("cd_filename") or sp["name"],
+                            "name": fix_thai_typos(res.get("cd_filename") or sp["name"]),
                             "url": sp["url"],
                             "file_ref": get_url_file_ref(sp["url"]),
-                            "menu_name": sp.get("menu_name", ""),
-                            "source_page_name": sp.get("parent_menu", ""),
+                            "menu_name": fix_thai_typos(sp.get("menu_name", "")),
+                            "source_page_name": fix_thai_typos(sp.get("parent_menu", "")),
                             "source_page_url": sp.get("parent_url", ""),
                             "position_text": "",
                             "tag": res["tag"],
@@ -1806,11 +1926,11 @@ def main():
                     issue_items.append(
                         {
                             "item_type": "page",
-                            "name": sp["name"],
+                            "name": fix_thai_typos(sp["name"]),
                             "url": sp["url"],
                             "file_ref": "",
-                            "menu_name": sp.get("menu_name", ""),
-                            "source_page_name": sp.get("parent_menu", ""),
+                            "menu_name": fix_thai_typos(sp.get("menu_name", "")),
+                            "source_page_name": fix_thai_typos(sp.get("parent_menu", "")),
                             "source_page_url": sp.get("parent_url", ""),
                             "position_text": "",
                             "tag": res["tag"],
@@ -1845,7 +1965,7 @@ def main():
                     flush=True,
                 )
             else:
-                display_name = f["name"]
+                display_name = fix_thai_typos(f["name"])
                 if res.get("cd_filename") and res["cd_filename"] not in display_name:
                     display_name = f"{display_name} ({res['cd_filename']})"
                 print(
@@ -1858,8 +1978,8 @@ def main():
                         "name": display_name,
                         "url": f["url"],
                         "file_ref": f.get("file_ref") or get_url_file_ref(f["url"]),
-                        "menu_name": f.get("menu_name", ""),
-                        "source_page_name": f.get("source_page_name", ""),
+                        "menu_name": fix_thai_typos(f.get("menu_name", "")),
+                        "source_page_name": fix_thai_typos(f.get("source_page_name", "")),
                         "source_page_url": f.get("source_page_url", ""),
                         "position_text": f.get("position_text", ""),
                         "tag": res["tag"],
@@ -1894,11 +2014,12 @@ def main():
     date_th, time_th = format_thai_datetime(now_th)
     avg_sec = (sum(valid_secs) / len(valid_secs)) if valid_secs else None
 
+    menu_display = fix_thai_typos(TARGET_MENU_NAME)
     issue_count = len(issue_items)
     if issue_count == 0:
-        subject = f"[ปกติ 100%] ตรวจเว็บและไฟล์ {total_files} ไฟล์ เมนู{TARGET_MENU_NAME} ({date_th})"
+        subject = f"[ปกติ 100%] ตรวจเว็บและไฟล์ {total_files} ไฟล์ เมนู {menu_display} ({date_th})"
     else:
-        subject = f"[พบ {issue_count} จุดต้องเช็ก] ตรวจเว็บและไฟล์ เมนู{TARGET_MENU_NAME} ({date_th})"
+        subject = f"[พบ {issue_count} จุดต้องเช็ก] ตรวจเว็บและไฟล์ เมนู {menu_display} ({date_th})"
 
     plain_body = build_email_plain(
         date_th, time_th, total_pages, ok_pages, total_files, ok_files, issue_items, min_ssl_days
@@ -1914,10 +2035,10 @@ def main():
         issue_items,
         min_ssl_days,
         avg_sec,
-        logo_url=LOGO_URL,
+        logo_src=logo_info["url"],
     )
 
-    send_morning_email(subject, plain_body, html_body)
+    send_morning_email(subject, plain_body, html_body, logo_info)
     print(
         f"เสร็จสมบูรณ์! ตรวจหน้าเว็บ {ok_pages}/{total_pages} หน้า และไฟล์เอกสาร {ok_files}/{total_files} ไฟล์ (PDF ตรวจโครงสร้าง: {pdf_deep_count} ไฟล์)",
         flush=True,
