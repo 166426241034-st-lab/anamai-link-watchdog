@@ -9,6 +9,8 @@ on:
 jobs:
   run-watchdog:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -28,4 +30,5 @@ jobs:
           GMAIL_RECEIVER: ${{ secrets.GMAIL_RECEIVER }}
           SHEET_ID: ${{ secrets.SHEET_ID }}
           SHEET_NAME: ${{ secrets.SHEET_NAME }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: python scripts/watchdog.py
