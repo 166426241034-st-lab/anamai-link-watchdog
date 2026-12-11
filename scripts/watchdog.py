@@ -1,5 +1,7 @@
 import html
+import io
 import os
+import re
 import smtplib
 import socket
 import ssl
@@ -7,19 +9,83 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
-from urllib.parse import urljoin, urlparse
+from urllib.parse import unquote, urljoin, urlparse
 
 import requests
 from bs4 import BeautifulSoup
+from requests.adapters import HTTPAdapter
 
+try:
+    from pypdf import PdfReader
+
+    HAS_PYPDF = True
+except ImportError:
+    HAS_PYPDF = False
+
+# ================== ตั้งค่าหลัก (ปรับแก้ได้ตามต้องการ) ==================
 BASE_URL = "https://planning.anamai.moph.go.th/th/home"
 TARGET_MENU_NAME = "ดาวน์โหลดเอกสาร"
 REQUIRED_DOMAIN_KEYWORD = "planning"
+
 HEADERS = {
-    "User-Agent": "AnamaiPlanning-InternWatchdog/1.0 (+public-link-check)"
+    "User-Agent": "AnamaiPlanning-InternWatchdog/2.0 (+public-document-audit)"
 }
 TH_TZ = timezone(timedelta(hours=7))
-MAX_WORKERS = 5
+
+MAX_WORKERS = 6                # จำนวนเธรดที่ตรวจพร้อมกัน
+PAGE_TIMEOUT = (5, 15)         # เวลารอสูงสุดของหน้าเว็บ (วินาที)
+FILE_TIMEOUT = (5, 20)         # เวลารอสูงสุดของไฟล์ดาวน์โหลด (วินาที)
+
+# เพดานป้องกันการรันนานเกินไปบน GitHub Actions
+MAX_SUBPAGES_PER_MENU = 25     # สูงสุดกี่รายการย่อยต่อ 1 เมนู
+MAX_TOTAL_SUBPAGES = 250       # สูงสุดกี่หน้ารายการย่อยรวมทั้งหมด
+MAX_TOTAL_FILES = 600          # สูงสุดกี่ไฟล์ย่อยรวมทั้งหมดต่อรอบ
+MAX_PDF_DEEP_CHECK_MB = 15     # เปิดเช็กหน้า 1-2 จริงสำหรับ PDF ที่ไม่เกินกี่ MB
+MAX_ISSUES_IN_EMAIL = 30       # แสดงการ์ดปัญหาสูงสุดในอีเมล (กัน Gmail ตัดข้อความ)
+# =====================================================================
+
+FILE_EXTENSIONS = (
+    ".pdf",
+    ".doc",
+    ".docx",
+    ".xls",
+    ".xlsx",
+    ".ppt",
+    ".pptx",
+    ".zip",
+    ".rar",
+    ".7z",
+    ".csv",
+    ".rtf",
+)
+
+IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".ico", ".bmp")
+
+DOWNLOAD_PATH_HINTS = (
+    "/download",
+    "/downloads/",
+    "/file/",
+    "/files/",
+    "/upload/",
+    "/uploads/",
+    "/assets/upload",
+    "/storage/",
+    "download.php",
+    "getfile",
+)
+
+SKIP_PATH_KEYWORDS = (
+    "/login",
+    "/logout",
+    "/register",
+    "/search",
+    "/contact",
+    "/sitemap",
+    "/rss",
+    "/feed",
+    "/cart",
+    "/share",
+)
 
 THAI_MONTHS = [
     "",
@@ -38,6 +104,15 @@ THAI_MONTHS = [
 ]
 
 
+def create_session():
+    session = requests.Session()
+    adapter = HTTPAdapter(pool_connections=MAX_WORKERS * 2, pool_maxsize=MAX_WORKERS * 2)
+    session.mount("http://", adapter)
+    session.mount("https://", adapter)
+    session.headers.update(HEADERS)
+    return session
+
+
 def format_thai_datetime(dt: datetime):
     thai_year = dt.year + 543
     date_th = f"{dt.day} {THAI_MONTHS[dt.month]} {thai_year}"
@@ -45,34 +120,109 @@ def format_thai_datetime(dt: datetime):
     return date_th, time_th
 
 
-def _collect_valid_links(container, base_url: str, limit: int = 120):
+def format_size(size_bytes):
+    if size_bytes is None:
+        return "-"
+    if size_bytes < 1024:
+        return f"{size_bytes} B"
+    if size_bytes < 1024 * 1024:
+        return f"{size_bytes / 1024:.1f} KB"
+    return f"{size_bytes / (1024 * 1024):.2f} MB"
+
+
+def is_planning_url(url: str):
+    parsed = urlparse(url)
+    return (
+        parsed.scheme in ("http", "https")
+        and bool(parsed.hostname)
+        and REQUIRED_DOMAIN_KEYWORD in parsed.hostname.lower()
+    )
+
+
+def get_ext_from_string(text: str):
+    if not text:
+        return ""
+    clean = unquote(text).split("?")[0].split("#")[0].strip().lower()
+    for ext in FILE_EXTENSIONS:
+        if clean.endswith(ext):
+            return ext
+    return ""
+
+
+def parse_filename_from_cd(cd_header: str):
+    if not cd_header:
+        return ""
+    m_star = re.search(r"filename\*\s*=\s*[^']*'[^']*'([^;]+)", cd_header, re.I)
+    if m_star:
+        return unquote(m_star.group(1).strip().strip('"'))
+    m = re.search(r'filename\s*=\s*"?([^";]+)"?', cd_header, re.I)
+    if m:
+        return unquote(m.group(1).strip())
+    return ""
+
+
+def is_file_link_candidate(url: str, link_text: str, a_tag=None):
+    parsed = urlparse(url)
+    path_lower = parsed.path.lower()
+    text_lower = (link_text or "").strip().lower()
+
+    if a_tag is not None and a_tag.has_attr("download"):
+        return True
+    if any(path_lower.endswith(ext) for ext in FILE_EXTENSIONS):
+        return True
+    if any(hint in path_lower for hint in DOWNLOAD_PATH_HINTS):
+        return True
+    if re.search(r"\.(pdf|docx?|xlsx?|pptx?|zip|rar)\b", text_lower):
+        return True
+    if text_lower in ("ดาวน์โหลด", "download", "โหลดไฟล์", "ดาวน์โหลดไฟล์", "คลิกดาวน์โหลด"):
+        return True
+    if text_lower.startswith("ดาวน์โหลด") and text_lower != TARGET_MENU_NAME.lower():
+        if "เอกสาร" not in text_lower or len(text_lower) <= 18:
+            return True
+    return False
+
+
+def is_skippable_subpage(url: str):
+    parsed = urlparse(url)
+    path_lower = parsed.path.rstrip("/").lower()
+    if path_lower in ("", "/th", "/th/home", "/en", "/en/home"):
+        return True
+    if any(path_lower.endswith(ext) for ext in IMAGE_EXTENSIONS):
+        return True
+    if any(kw in path_lower for kw in SKIP_PATH_KEYWORDS):
+        return True
+    # ข้าม pagination หน้าลึกเกินหน้า 2 เพื่อกันวนไม่รู้จบ
+    page_match = re.search(r"[?&]page=(\d+)", url, re.I)
+    if page_match and int(page_match.group(1)) > 2:
+        return True
+    return False
+
+
+def _collect_valid_links(container, base_url: str, limit: int = 200):
     found = []
     seen = set()
     for a in container.find_all("a", href=True):
         raw_href = (a.get("href") or "").strip()
         if not raw_href or raw_href.startswith(("#", "javascript:", "mailto:", "tel:")):
             continue
-
         full_url = urljoin(base_url, raw_href).split("#")[0].strip()
         parsed = urlparse(full_url)
         if parsed.scheme not in ("http", "https") or not parsed.hostname:
             continue
         if full_url in seen:
             continue
-
         seen.add(full_url)
         text = a.get_text(" ", strip=True)
         name = text if text else (parsed.path or full_url)
-        found.append({"name": name[:80], "url": full_url, "domain": parsed.hostname})
-
+        found.append({"name": name[:90], "url": full_url, "domain": parsed.hostname})
         if len(found) >= limit:
             break
     return found
 
 
-def crawl_download_menu(base_url: str):
-    print(f"กำลังดึงลิงก์เฉพาะเมนู '{TARGET_MENU_NAME}' จาก {base_url} ...", flush=True)
-    resp = requests.get(base_url, headers=HEADERS, timeout=(8, 15))
+def crawl_download_menu(session, base_url: str):
+    print(f"[ขั้นที่ 1] กำลังดึงเมนูและเมนูย่อยภายใต้ '{TARGET_MENU_NAME}' ...", flush=True)
+    resp = session.get(base_url, timeout=PAGE_TIMEOUT)
     resp.raise_for_status()
     resp.encoding = resp.apparent_encoding or "utf-8"
 
@@ -92,8 +242,12 @@ def crawl_download_menu(base_url: str):
         for _ in range(4):
             if not parent:
                 break
-            links = _collect_valid_links(parent, base_url)
-            if 4 <= len(links) <= 100:
+            parent_text = parent.get_text(" ", strip=True)
+            # กันไม่ให้เผลอไต่ขึ้นไปกินแถบเมนูหลักทั้งหมด
+            if "เกี่ยวกับหน่วยงาน" in parent_text and "ข่าวประชาสัมพันธ์" in parent_text:
+                break
+            links = _collect_valid_links(parent, base_url, limit=200)
+            if 4 <= len(links) <= 200:
                 raw_links = links
                 break
             parent = parent.parent
@@ -121,23 +275,558 @@ def crawl_download_menu(base_url: str):
         if REQUIRED_DOMAIN_KEYWORD in (item["domain"] or "").lower()
     ]
     print(
-        f"พบในเมนูทั้งหมด {len(raw_links)} รายการ -> กรองเฉพาะโดเมนที่มี '{REQUIRED_DOMAIN_KEYWORD}' เหลือ {len(filtered_links)} รายการ",
+        f"พบในเมนู '{TARGET_MENU_NAME}' ทั้งหมด {len(raw_links)} รายการ -> เฉพาะโดเมน '{REQUIRED_DOMAIN_KEYWORD}' เหลือ {len(filtered_links)} รายการ",
         flush=True,
     )
     return filtered_links
 
 
-def check_url_status(url: str):
+def extract_main_content(soup: BeautifulSoup):
+    content = (
+        soup.find("main")
+        or soup.find(attrs={"role": "main"})
+        or soup.find("article")
+        or soup.find(
+            "div",
+            class_=re.compile(
+                r"(main-content|page-content|content-area|entry-content|detail-content)",
+                re.I,
+            ),
+        )
+        or soup.body
+        or soup
+    )
+
+    # ลบส่วนแถบเมนูด้านบน/ด้านล่าง เพื่อไม่ให้ดึงลิงก์เมนูหลักมาตรวจซ้ำ
+    for tag in list(content.find_all(["header", "nav", "footer", "script", "style", "noscript"])):
+        tag.decompose()
+
+    noise_pattern = re.compile(
+        r"\b(navbar|main-menu|top-menu|site-header|site-footer|footer-area|breadcrumb|cookie-consent)\b",
+        re.I,
+    )
+    for tag in list(content.find_all(["div", "ul", "section"])):
+        if not getattr(tag, "attrs", None):
+            continue
+        cls = " ".join(tag.get("class") or [])
+        el_id = tag.get("id") or ""
+        if noise_pattern.search(cls) or noise_pattern.search(el_id):
+            tag.decompose()
+
+    return content
+
+
+def infer_file_label(a_tag, fallback_url: str):
+    text = a_tag.get_text(" ", strip=True)
+    # ถ้าปุ่มเขียนแค่ "ดาวน์โหลด" ให้ลองหาชื่อเอกสารจากแถว/การ์ดที่ห่อปุ่มนั้นอยู่
+    if not text or text.lower() in ("ดาวน์โหลด", "download", "โหลดไฟล์", "คลิกดาวน์โหลด", "ดูเอกสาร"):
+        parent = a_tag.parent
+        for _ in range(3):
+            if not parent:
+                break
+            row_text = parent.get_text(" ", strip=True)
+            cleaned = re.sub(r"\b(ดาวน์โหลด|download|ขนาดไฟล์|ดูรายละเอียด)\b", "", row_text, flags=re.I)
+            cleaned = re.sub(r"\s+", " ", cleaned).strip(" -|•")
+            if 5 <= len(cleaned) <= 140:
+                return cleaned[:95]
+            parent = parent.parent
+        filename = unquote(urlparse(fallback_url).path.split("/")[-1])
+        return filename[:95] if filename else fallback_url[:95]
+    return text[:95]
+
+
+def inspect_pdf_pages(content_bytes: bytes):
+    """เปิดไฟล์ PDF และตรวจโครงสร้างหน้า 1-2"""
+    if b"%PDF" not in content_bytes[:64]:
+        return False, "ไม่ใช่ไฟล์ PDF จริง", "เนื้อหาด้านในไม่ใช่โครงสร้างไฟล์ PDF (อาจเป็นไฟล์เสียหรือถูกแทนที่ด้วยหน้าเว็บ)"
+
+    if len(content_bytes) < 300:
+        return False, "ไฟล์ PDF ว่าง/เล็กผิดปกติ", f"ไฟล์มีขนาดเพียง {len(content_bytes)} ไบต์ ไม่เพียงพอจะเป็นเอกสาร PDF ที่สมบูรณ์"
+
+    if not HAS_PYPDF:
+        return True, "", "ตรวจหัวไฟล์ %PDF และขนาดผ่าน"
+
     try:
-        with requests.get(
-            url, headers=HEADERS, timeout=(5, 8), allow_redirects=True, stream=True
-        ) as r:
-            elapsed_sec = round(r.elapsed.total_seconds(), 2)
-            return r.status_code, elapsed_sec, ""
-    except requests.Timeout:
-        return "TIMEOUT", None, "TIMEOUT"
+        reader = PdfReader(io.BytesIO(content_bytes))
+        if reader.is_encrypted:
+            try:
+                if reader.decrypt("") == 0:
+                    return True, "", "ไฟล์ PDF ติดรหัสผ่าน (โครงสร้างไฟล์ปกติ)"
+            except Exception:
+                return True, "", "ไฟล์ PDF เข้ารหัสไว้ (โครงสร้างไฟล์ปกติ)"
+
+        num_pages = len(reader.pages)
+        if num_pages < 1:
+            return False, "ไฟล์ PDF ไม่มีหน้าเอกสาร", "เปิดโครงสร้างไฟล์ได้แต่พบ 0 หน้า (ไฟล์ว่างเปล่า)"
+
+        pages_to_check = min(2, num_pages)
+        for p_idx in range(pages_to_check):
+            page = reader.pages[p_idx]
+            # เช็กว่าโครงสร้างหน้า (ขนาดกระดาษ) ไม่พัง
+            _ = page.mediabox
+            try:
+                _ = page.extract_text()
+            except Exception:
+                # ไฟล์สแกนหรือฟอนต์ไทยเก่าบางตัวอาจดึง text ไม่ได้ แต่หน้ายังเปิดดูได้ปกติ
+                pass
+
+        return True, "", f"เปิดอ่านหน้า 1-{pages_to_check} ผ่าน (ทั้งหมด {num_pages} หน้า)"
     except Exception as e:
-        return "ERROR", None, str(e)[:200]
+        return (
+            False,
+            "ไฟล์ PDF เสียหาย",
+            f"ไม่สามารถเปิดอ่านหน้า 1-2 ของไฟล์ PDF ได้ ({str(e)[:80]})",
+        )
+
+
+def inspect_file_response(resp, url: str):
+    """ตรวจสอบไฟล์จาก HTTP response แบบ stream"""
+    elapsed_sec = round(resp.elapsed.total_seconds(), 2)
+    status = resp.status_code
+
+    if not (200 <= status < 400):
+        return {
+            "ok": False,
+            "status": status,
+            "elapsed_sec": elapsed_sec,
+            "size_bytes": None,
+            "tag": "ไม่พบไฟล์" if status == 404 else f"ดาวน์โหลดไม่ได้ (รหัส {status})",
+            "reason": "ไฟล์อาจถูกลบ ย้ายตำแหน่ง หรือเซิร์ฟเวอร์ไม่พร้อมให้บริการ",
+            "tip": "เข้าหน้าเว็บต้นทางเพื่อเช็กปุ่มดาวน์โหลด แล้วอัปโหลดไฟล์ใหม่หากไฟล์หาย",
+            "note": "",
+            "pdf_deep": False,
+        }
+
+    content_type = (resp.headers.get("Content-Type") or "").lower()
+    cd_header = resp.headers.get("Content-Disposition") or ""
+    cd_filename = parse_filename_from_cd(cd_header)
+    content_length_raw = resp.headers.get("Content-Length")
+    declared_size = int(content_length_raw) if (content_length_raw and content_length_raw.isdigit()) else None
+
+    if declared_size == 0:
+        return {
+            "ok": False,
+            "status": status,
+            "elapsed_sec": elapsed_sec,
+            "size_bytes": 0,
+            "tag": "ไฟล์ว่างเปล่า (0 ไบต์)",
+            "reason": "ไฟล์มีขนาด 0 ไบต์ ไม่มีข้อมูลเอกสารข้างใน",
+            "tip": "อัปโหลดไฟล์เอกสารฉบับสมบูรณ์ขึ้นระบบแทนไฟล์เดิม",
+            "note": "",
+            "pdf_deep": False,
+        }
+
+    ext = get_ext_from_string(cd_filename) or get_ext_from_string(url)
+    is_pdf = ext == ".pdf" or "application/pdf" in content_type
+
+    iterator = resp.iter_content(chunk_size=16384)
+    first_chunk = b""
+    for chunk in iterator:
+        if chunk:
+            first_chunk = chunk
+            break
+
+    if not first_chunk:
+        return {
+            "ok": False,
+            "status": status,
+            "elapsed_sec": elapsed_sec,
+            "size_bytes": 0,
+            "tag": "ไฟล์ว่างเปล่า (0 ไบต์)",
+            "reason": "ดาวน์โหลดไฟล์ไม่ได้รับข้อมูลใดๆ กลับมา",
+            "tip": "ลองกดทดสอบดาวน์โหลดไฟล์นี้และอัปโหลดไฟล์ใหม่หากไฟล์เสีย",
+            "note": "",
+            "pdf_deep": False,
+        }
+
+    head_lower = first_chunk[:512].lstrip().lower()
+    looks_like_html = (
+        "text/html" in content_type
+        or head_lower.startswith(b"<!doctype html")
+        or head_lower.startswith(b"<html")
+    )
+
+    # ดักกรณีลิงก์ควรเป็นไฟล์แต่เซิร์ฟเวอร์คืนหน้าเว็บ HTML error กลับมา
+    if looks_like_html and (ext in FILE_EXTENSIONS or is_pdf):
+        return {
+            "ok": False,
+            "status": status,
+            "elapsed_sec": elapsed_sec,
+            "size_bytes": declared_size or len(first_chunk),
+            "tag": "ลิงก์ไฟล์เสีย (คืนหน้าเว็บแทนไฟล์)",
+            "reason": "ลิงก์ดาวน์โหลดไม่ได้ส่งตัวไฟล์เอกสารกลับมา แต่เปิดไปเจอหน้าเว็บ/หน้าแจ้งเตือนแทน",
+            "tip": "ตรวจสอบที่อยู่ไฟล์ในระบบหลังบ้าน หรืออัปโหลดไฟล์ใหม่ลงหน้ารายการนี้",
+            "note": "",
+            "pdf_deep": False,
+        }
+
+    # กรณีไฟล์ PDF: เปิดตรวจหน้า 1-2 จริงถ้าขนาดไม่เกินเพดาน
+    if is_pdf:
+        if b"%PDF" not in first_chunk[:64]:
+            return {
+                "ok": False,
+                "status": status,
+                "elapsed_sec": elapsed_sec,
+                "size_bytes": declared_size or len(first_chunk),
+                "tag": "ไฟล์ PDF เสียหาย",
+                "reason": "ส่วนหัวของไฟล์ไม่ตรงกับมาตรฐาน PDF ทำให้เปิดอ่านไม่ได้",
+                "tip": "เปิดเช็กไฟล์ต้นฉบับบนเครื่องแล้วอัปโหลดขึ้นเว็บใหม่อีกครั้ง",
+                "note": "",
+                "pdf_deep": False,
+            }
+
+        max_bytes = MAX_PDF_DEEP_CHECK_MB * 1024 * 1024
+        if declared_size is not None and declared_size > max_bytes:
+            return {
+                "ok": True,
+                "status": status,
+                "elapsed_sec": elapsed_sec,
+                "size_bytes": declared_size,
+                "tag": "",
+                "reason": "",
+                "tip": "",
+                "note": f"ไฟล์ใหญ่ ({format_size(declared_size)}) — ตรวจหัวไฟล์ %PDF ผ่าน",
+                "pdf_deep": False,
+            }
+
+        buf = bytearray(first_chunk)
+        exceeded = False
+        for chunk in iterator:
+            if not chunk:
+                continue
+            buf.extend(chunk)
+            if len(buf) > max_bytes:
+                exceeded = True
+                break
+
+        if exceeded:
+            return {
+                "ok": True,
+                "status": status,
+                "elapsed_sec": elapsed_sec,
+                "size_bytes": declared_size or len(buf),
+                "tag": "",
+                "reason": "",
+                "tip": "",
+                "note": f"ไฟล์ใหญ่เกิน {MAX_PDF_DEEP_CHECK_MB} MB — ตรวจหัวไฟล์ %PDF ผ่าน",
+                "pdf_deep": False,
+            }
+
+        ok_pdf, err_tag, msg = inspect_pdf_pages(bytes(buf))
+        if not ok_pdf:
+            return {
+                "ok": False,
+                "status": status,
+                "elapsed_sec": elapsed_sec,
+                "size_bytes": len(buf),
+                "tag": err_tag,
+                "reason": msg,
+                "tip": "ลองเปิดไฟล์นี้ในเบราว์เซอร์ หากเปิดไม่ได้ให้แปลงเป็น PDF ใหม่แล้วอัปโหลดแทน",
+                "note": "",
+                "pdf_deep": True,
+            }
+        return {
+            "ok": True,
+            "status": status,
+            "elapsed_sec": elapsed_sec,
+            "size_bytes": len(buf),
+            "tag": "",
+            "reason": "",
+            "tip": "",
+            "note": msg,
+            "pdf_deep": HAS_PYPDF,
+        }
+
+    # กรณีไฟล์ Office รุ่นใหม่ / ZIP (.docx, .xlsx, .pptx, .zip)
+    if ext in (".docx", ".xlsx", ".pptx", ".zip"):
+        if not first_chunk.startswith(b"PK"):
+            return {
+                "ok": False,
+                "status": status,
+                "elapsed_sec": elapsed_sec,
+                "size_bytes": declared_size or len(first_chunk),
+                "tag": f"ไฟล์ {ext.upper()} เสียหาย",
+                "reason": "โครงสร้างหัวไฟล์ไม่ถูกต้อง อาจเกิดจากการอัปโหลดไม่สมบูรณ์",
+                "tip": "ตรวจสอบไฟล์ต้นฉบับและอัปโหลดไฟล์นี้ใหม่อีกครั้ง",
+                "note": "",
+                "pdf_deep": False,
+            }
+
+    # กรณีไฟล์ RAR
+    if ext == ".rar" and not first_chunk.startswith(b"Rar!"):
+        return {
+            "ok": False,
+            "status": status,
+            "elapsed_sec": elapsed_sec,
+            "size_bytes": declared_size or len(first_chunk),
+            "tag": "ไฟล์ RAR เสียหาย",
+            "reason": "โครงสร้างไฟล์บีบอัดไม่สมบูรณ์",
+            "tip": "บีบอัดไฟล์ต้นฉบับใหม่แล้วอัปโหลดแทน",
+            "note": "",
+            "pdf_deep": False,
+        }
+
+    # กรณีไฟล์ Office รุ่นเก่า (.doc, .xls, .ppt)
+    if ext in (".doc", ".xls", ".ppt"):
+        valid_legacy = (
+            first_chunk.startswith(b"\xd0\xcf\x11\xe0")
+            or first_chunk.startswith(b"PK")
+            or first_chunk.lstrip().startswith(b"{\\rtf")
+        )
+        if not valid_legacy and len(first_chunk) < 256:
+            return {
+                "ok": False,
+                "status": status,
+                "elapsed_sec": elapsed_sec,
+                "size_bytes": declared_size or len(first_chunk),
+                "tag": f"ไฟล์ {ext.upper()} ไม่สมบูรณ์",
+                "reason": "ขนาดไฟล์เล็กผิดปกติและไม่ตรงกับรูปแบบเอกสารมาตรฐาน",
+                "tip": "ลองกดเปิดไฟล์นี้และอัปโหลดใหม่หากไฟล์เสีย",
+                "note": "",
+                "pdf_deep": False,
+            }
+
+    return {
+        "ok": True,
+        "status": status,
+        "elapsed_sec": elapsed_sec,
+        "size_bytes": declared_size or len(first_chunk),
+        "tag": "",
+        "reason": "",
+        "tip": "",
+        "note": "ตรวจหัวไฟล์และขนาดผ่าน",
+        "pdf_deep": False,
+    }
+
+
+def check_file_deep(session, file_item: dict):
+    url = file_item["url"]
+    try:
+        with session.get(url, timeout=FILE_TIMEOUT, allow_redirects=True, stream=True) as resp:
+            return inspect_file_response(resp, url)
+    except requests.Timeout:
+        return {
+            "ok": False,
+            "status": "TIMEOUT",
+            "elapsed_sec": None,
+            "size_bytes": None,
+            "tag": "โหลดไฟล์ช้าเกินกำหนด",
+            "reason": f"ไฟล์ไม่ตอบสนองภายใน {FILE_TIMEOUT[1]} วินาที อาจไฟล์ใหญ่มากหรือเซิร์ฟเวอร์ขัดข้อง",
+            "tip": "ลองกดทดสอบดาวน์โหลดไฟล์ด้วยตัวเอง หากโหลดไม่ได้ให้แจ้งผู้ดูแลระบบ",
+            "note": "",
+            "pdf_deep": False,
+        }
+    except Exception as e:
+        err_lower = str(e).lower()
+        tag = "เชื่อมต่อไฟล์ไม่ได้"
+        reason = "ไม่สามารถเข้าถึงลิงก์ไฟล์ดาวน์โหลดได้ในขณะนี้"
+        if "ssl" in err_lower or "certificate" in err_lower:
+            tag = "ความปลอดภัยลิงก์ไฟล์มีปัญหา"
+            reason = "ใบรับรองความปลอดภัย (HTTPS) ของลิงก์ไฟล์มีปัญหา"
+        elif url.startswith("http://"):
+            tag = "เชื่อมต่อไม่ได้ (ลิงก์เก่า)"
+            reason = "ลิงก์ไฟล์ยังใช้รูปแบบเก่า (http://) และไม่สามารถเชื่อมต่อได้"
+        return {
+            "ok": False,
+            "status": "ERROR",
+            "elapsed_sec": None,
+            "size_bytes": None,
+            "tag": tag,
+            "reason": reason,
+            "tip": "เข้าไปตรวจสอบลิงก์ไฟล์ในหน้าเว็บต้นทางแล้วอัปเดตให้ถูกต้อง",
+            "note": "",
+            "pdf_deep": False,
+        }
+
+
+def translate_page_error(status, err: str, url: str):
+    err_lower = (err or "").lower()
+    if status == "TIMEOUT":
+        return (
+            "โหลดช้าเกินกำหนด",
+            f"หน้าเว็บไม่ตอบสนองภายใน {PAGE_TIMEOUT[1]} วินาที หรือเซิร์ฟเวอร์กำลังทำงานหนัก",
+            "ลองกดเปิดหน้าเว็บด้วยตัวเอง หากยังหมุนค้างนานให้แจ้งฝ่ายดูแลระบบ",
+        )
+    if isinstance(status, int):
+        if status == 404:
+            return (
+                "ไม่พบหน้าเว็บ",
+                "ลิงก์หน้าเว็บนี้อาจถูกลบหรือเปลี่ยนที่อยู่แล้ว",
+                "ตรวจสอบลิงก์เมนูในระบบหลังบ้านแล้วอัปเดตให้ชี้ไปยังหน้าใหม่",
+            )
+        if status == 403:
+            return (
+                "จำกัดสิทธิ์การเข้าถึง",
+                "หน้าเว็บไม่อนุญาตให้เข้าดูจากภายนอก",
+                "เช็กการตั้งค่าสิทธิ์เผยแพร่ของหน้าเว็บนี้ในระบบหลังบ้าน",
+            )
+        if 500 <= status < 600:
+            return (
+                "ระบบหน้าเว็บขัดข้อง",
+                "เซิร์ฟเวอร์ของหน้าเว็บนี้เกิดข้อผิดพลาดชั่วคราว",
+                "รอสักครู่แล้วลองเปิดใหม่ หากยังค้างให้แจ้งผู้ดูแลระบบ",
+            )
+        return (
+            f"เปิดหน้าเว็บไม่ได้ (รหัส {status})",
+            "หน้าเว็บไม่พร้อมใช้งานในขณะนี้",
+            "กดปุ่มเปิดตรวจหน้าเว็บเพื่อเช็กอาการจริง",
+        )
+    if "ssl" in err_lower or "certificate" in err_lower:
+        return (
+            "ความปลอดภัยมีปัญหา",
+            "ใบรับรองความปลอดภัย (HTTPS) ของหน้าเว็บนี้ไม่สมบูรณ์หรือหมดอายุ",
+            "แจ้งผู้ดูแลระบบตรวจสอบใบรับรอง SSL",
+        )
+    if url.startswith("http://"):
+        return (
+            "เชื่อมต่อไม่ได้ (ลิงก์เก่า)",
+            "ไม่สามารถเชื่อมต่อหน้าเว็บได้ และลิงก์ยังใช้รูปแบบเก่า (http://)",
+            "ลองเปลี่ยนลิงก์ในเมนูเป็น https:// หรือตรวจว่าหน้าเว็บนี้ยังใช้งานอยู่ไหม",
+        )
+    return (
+        "เชื่อมต่อไม่ได้",
+        "ไม่สามารถเชื่อมต่อหน้าเว็บได้ในขณะนี้ (อาจปิดปรับปรุงหรือลิงก์ขัดข้อง)",
+        "กดปุ่มเปิดตรวจหน้าเว็บ หากเปิดไม่ได้ให้แจ้งฝ่ายดูแลระบบ",
+    )
+
+
+def fetch_and_scan_page(session, page_item: dict, discover_subpages: bool = True):
+    """ตรวจหน้าเว็บ 1 หน้า + กวาดหาลิงก์ไฟล์ดาวน์โหลดและหน้ารายการย่อยข้างใน"""
+    url = page_item["url"]
+    try:
+        with session.get(url, timeout=PAGE_TIMEOUT, allow_redirects=True, stream=True) as resp:
+            status = resp.status_code
+            elapsed_sec = round(resp.elapsed.total_seconds(), 2)
+            content_type = (resp.headers.get("Content-Type") or "").lower()
+
+            if not (200 <= status < 400):
+                tag, reason, tip = translate_page_error(status, "", url)
+                return {
+                    "kind": "page",
+                    "ok": False,
+                    "status": status,
+                    "elapsed_sec": elapsed_sec,
+                    "tag": tag,
+                    "reason": reason,
+                    "tip": tip,
+                    "subpages": [],
+                    "files": [],
+                }
+
+            # ถ้าหน้าลิงก์นี้จริงๆ แล้วคือไฟล์ดาวน์โหลดโดยตรง ให้ตรวจแบบไฟล์ทันที
+            is_non_html = bool(content_type) and ("text/html" not in content_type and "xhtml" not in content_type)
+            if is_non_html:
+                file_res = inspect_file_response(resp, url)
+                file_res["kind"] = "direct_file"
+                return file_res
+
+            # อ่าน HTML สูงสุด 3 MB
+            chunks = []
+            total_read = 0
+            for ch in resp.iter_content(chunk_size=32768):
+                if not ch:
+                    continue
+                chunks.append(ch)
+                total_read += len(ch)
+                if total_read >= 3 * 1024 * 1024:
+                    break
+            raw_bytes = b"".join(chunks)
+            encoding = resp.encoding or "utf-8"
+            html_text = raw_bytes.decode(encoding, errors="replace")
+
+        soup = BeautifulSoup(html_text, "html.parser")
+        main_area = extract_main_content(soup)
+
+        found_files = []
+        found_subpages = []
+        seen_urls = set()
+
+        for a in main_area.find_all("a", href=True):
+            raw_href = (a.get("href") or "").strip()
+            if not raw_href or raw_href.startswith(("#", "javascript:", "mailto:", "tel:")):
+                continue
+
+            full_url = urljoin(url, raw_href).split("#")[0].strip()
+            if not is_planning_url(full_url):
+                continue
+            if full_url == url or full_url in seen_urls:
+                continue
+            seen_urls.add(full_url)
+
+            link_text = a.get_text(" ", strip=True)
+            if is_file_link_candidate(full_url, link_text, a):
+                found_files.append(
+                    {
+                        "name": infer_file_label(a, full_url),
+                        "url": full_url,
+                        "source_page_name": page_item["name"],
+                        "source_page_url": url,
+                    }
+                )
+            elif discover_subpages and not is_skippable_subpage(full_url):
+                sub_name = link_text[:90] if link_text else unquote(urlparse(full_url).path)[-60:]
+                found_subpages.append(
+                    {
+                        "name": sub_name,
+                        "url": full_url,
+                        "parent_menu": page_item["name"],
+                        "parent_url": url,
+                    }
+                )
+
+        # เช็กกรณีหน้าเว็บเปิดได้ 200 แต่เนื้อหาโล่งสนิทและไม่มีลิงก์อะไรเลย
+        clean_text = main_area.get_text(" ", strip=True)
+        if len(clean_text) < 20 and not found_files and not found_subpages:
+            return {
+                "kind": "page",
+                "ok": False,
+                "status": status,
+                "elapsed_sec": elapsed_sec,
+                "tag": "หน้าเว็บว่างเปล่า",
+                "reason": "หน้าเว็บเปิดติดแต่ไม่พบเนื้อหาหรือรายการเอกสารข้างในเลย",
+                "tip": "เปิดตรวจหน้าเว็บว่าข้อมูลหายหรือยังไม่ได้ลงประกาศเอกสาร",
+                "subpages": [],
+                "files": [],
+            }
+
+        return {
+            "kind": "page",
+            "ok": True,
+            "status": status,
+            "elapsed_sec": elapsed_sec,
+            "tag": "",
+            "reason": "",
+            "tip": "",
+            "subpages": found_subpages[:MAX_SUBPAGES_PER_MENU],
+            "files": found_files,
+        }
+
+    except requests.Timeout:
+        tag, reason, tip = translate_page_error("TIMEOUT", "", url)
+        return {
+            "kind": "page",
+            "ok": False,
+            "status": "TIMEOUT",
+            "elapsed_sec": None,
+            "tag": tag,
+            "reason": reason,
+            "tip": tip,
+            "subpages": [],
+            "files": [],
+        }
+    except Exception as e:
+        tag, reason, tip = translate_page_error("ERROR", str(e)[:200], url)
+        return {
+            "kind": "page",
+            "ok": False,
+            "status": "ERROR",
+            "elapsed_sec": None,
+            "tag": tag,
+            "reason": reason,
+            "tip": tip,
+            "subpages": [],
+            "files": [],
+        }
 
 
 def check_ssl_days_left(domain: str):
@@ -157,61 +846,6 @@ def check_ssl_days_left(domain: str):
         return None
 
 
-def translate_issue_detail(status, err: str, ssl_days, url: str):
-    err_lower = (err or "").lower()
-    tag = "ต้องตรวจสอบ"
-    reason = "พบความผิดปกติในการเข้าถึงหน้าเว็บ"
-    tip = "กดปุ่มด้านล่างเพื่อลองเปิดหน้าเว็บด้วยตัวเอง หากยังเปิดไม่ได้ให้แจ้งผู้ดูแลระบบ"
-
-    if status == "TIMEOUT":
-        tag = "โหลดช้าเกินกำหนด"
-        reason = "หน้าเว็บไม่ตอบสนองภายในเวลาที่กำหนด หรือเซิร์ฟเวอร์อาจกำลังทำงานหนัก"
-        tip = "ลองกดเปิดดูอีกครั้ง หากเปิดไม่ได้หรือหมุนค้างนาน ให้แจ้งฝ่ายดูแลระบบตรวจสอบเซิร์ฟเวอร์"
-    elif isinstance(status, int):
-        if status == 404:
-            tag = "ไม่พบหน้าเว็บ"
-            reason = "ลิงก์ปลายทางอาจถูกลบ เปลี่ยนชื่อ หรือย้ายที่อยู่เอกสารแล้ว"
-            tip = "ตรวจสอบลิงก์ในระบบหลังบ้าน แล้วอัปเดตลิงก์เมนูให้ชี้ไปยังหน้าเอกสารใหม่"
-        elif status == 403:
-            tag = "จำกัดสิทธิ์การเข้าถึง"
-            reason = "หน้าเว็บไม่อนุญาตให้เข้าดูจากภายนอก หรือมีการตั้งค่าป้องกันการเข้าถึงไว้"
-            tip = "ลองเปิดผ่านเครือข่ายภายในหน่วยงาน หากบุคคลทั่วไปควรเข้าได้ให้ตรวจสอบสิทธิ์หน้าเว็บ"
-        elif 500 <= status < 600:
-            tag = "ระบบหน้าเว็บขัดข้อง"
-            reason = "เครื่องเซิร์ฟเวอร์ของหน้าเว็บนี้กำลังมีปัญหาชั่วคราว"
-            tip = "รอสักครู่แล้วลองเปิดใหม่ หากยังเข้าไม่ได้ให้แจ้งผู้ดูแลระบบเว็บไซต์"
-        elif status >= 400:
-            tag = f"เปิดไม่ได้ (รหัส {status})"
-            reason = "หน้าเว็บไม่สามารถเปิดใช้งานได้ตามปกติในขณะนี้"
-    elif status == "ERROR":
-        if "ssl" in err_lower or "certificate" in err_lower:
-            tag = "ความปลอดภัยมีปัญหา"
-            reason = "ใบรับรองความปลอดภัย (HTTPS) ของหน้าเว็บนี้ไม่สมบูรณ์หรือหมดอายุ"
-            tip = "แจ้งผู้ดูแลระบบต่ออายุหรือตั้งค่าใบรับรองความปลอดภัย (SSL) ของโดเมนนี้"
-        elif "nameresolution" in err_lower or "getaddrinfo" in err_lower:
-            tag = "ไม่พบที่อยู่เว็บ"
-            reason = "ระบบหาชื่อเว็บไซต์นี้ไม่พบ ลิงก์อาจพิมพ์ผิดหรือปิดการใช้งานไปแล้ว"
-            tip = "ตรวจสอบความถูกต้องของลิงก์ในเมนู หรือนำเมนูที่เลิกใช้งานแล้วออก"
-        elif url.startswith("http://"):
-            tag = "เชื่อมต่อไม่ได้ (ลิงก์เก่า)"
-            reason = "ไม่สามารถเชื่อมต่อหน้าเว็บได้ และลิงก์ยังใช้รูปแบบเก่า (http://) ซึ่งอาจปิดพอร์ตหรือปิดระบบไปแล้ว"
-            tip = "ลองเปลี่ยนลิงก์เป็น https:// หรือเช็กว่าหน้าเว็บนี้ยังเปิดใช้งานอยู่หรือไม่"
-        else:
-            tag = "เชื่อมต่อไม่ได้"
-            reason = "ไม่สามารถเชื่อมต่อหน้าเว็บได้ในขณะนี้ (อาจปิดปรับปรุงหรือลิงก์ขัดข้อง)"
-            tip = "ลองกดเปิดหน้าเว็บด้วยตัวเอง หากเข้าไม่ได้ให้ตรวจสอบสถานะเซิร์ฟเวอร์หรืออัปเดตลิงก์"
-
-    if ssl_days is not None and ssl_days <= 30:
-        if isinstance(status, int) and 200 <= status < 400:
-            tag = "ใบรับรองใกล้หมดอายุ"
-            reason = f"หน้าเว็บยังเปิดได้ปกติ แต่ใบรับรองความปลอดภัย (HTTPS) เหลือเวลาใช้งานอีก {ssl_days} วัน"
-            tip = "แจ้งฝ่ายไอทีเตรียมต่ออายุใบรับรองความปลอดภัยก่อนครบกำหนด"
-        else:
-            reason += f" (และใบรับรองความปลอดภัยเหลือ {ssl_days} วัน)"
-
-    return tag, reason, tip
-
-
 def summarize_speed(avg_sec):
     if avg_sec is None:
         return "ไม่สามารถวัดได้", "#64748b", "ไม่มีข้อมูลความเร็ว"
@@ -225,15 +859,20 @@ def summarize_speed(avg_sec):
 def build_email_html(
     date_th: str,
     time_th: str,
-    total: int,
-    ok_count: int,
+    total_pages: int,
+    ok_pages: int,
+    total_files: int,
+    ok_files: int,
+    pdf_deep_count: int,
     issue_items: list,
     min_ssl_days,
     avg_sec,
 ):
+    total_checked = total_pages + total_files
+    total_ok = ok_pages + ok_files
     issue_count = len(issue_items)
     all_good = issue_count == 0
-    health_pct = round((ok_count / total) * 100, 1) if total > 0 else 0.0
+    health_pct = round((total_ok / total_checked) * 100, 1) if total_checked > 0 else 0.0
     bar_width = int(round(health_pct))
     if health_pct > 0 and bar_width < 4:
         bar_width = 4
@@ -273,40 +912,80 @@ def build_email_html(
         ssl_sub = f"ใช้งานได้อีก {min_ssl_days} วัน"
 
     if issue_items:
+        shown_issues = issue_items[:MAX_ISSUES_IN_EMAIL]
+        hidden_count = max(0, len(issue_items) - len(shown_issues))
         cards = []
-        for idx, item in enumerate(issue_items, start=1):
+        for idx, item in enumerate(shown_issues, start=1):
+            is_file = item["item_type"] == "file"
+            type_badge_bg = "#ede9fe" if is_file else "#e0f2fe"
+            type_badge_color = "#6d28d9" if is_file else "#0369a1"
+            type_label = "ไฟล์เอกสาร" if is_file else "หน้าเว็บ"
+
             safe_tag = html.escape(item["tag"])
             safe_name = html.escape(item["name"])
             safe_reason = html.escape(item["reason"])
             safe_tip = html.escape(item["tip"])
             safe_url = html.escape(item["url"], quote=True)
+
+            source_html = ""
+            if item.get("source_page_name"):
+                source_html = f"""
+                  <div style="font-size:12px; color:#64748b; margin-bottom:8px;">
+                    อยู่ในหน้า: <strong style="color:#334155;">{html.escape(item['source_page_name'])}</strong>
+                  </div>
+                """
+
+            buttons_html = f"""
+              <a href="{safe_url}" target="_blank" style="display:inline-block; background:#0f172a; color:#ffffff; text-decoration:none; font-size:13px; font-weight:600; padding:8px 14px; border-radius:9px; margin-right:8px; margin-bottom:6px;">
+                {"ทดสอบลิงก์ไฟล์" if is_file else "เปิดตรวจหน้าเว็บ"} &#8594;
+              </a>
+            """
+            if is_file and item.get("source_page_url"):
+                safe_src_url = html.escape(item["source_page_url"], quote=True)
+                buttons_html += f"""
+                  <a href="{safe_src_url}" target="_blank" style="display:inline-block; background:#ffffff; border:1px solid #cbd5e1; color:#334155; text-decoration:none; font-size:13px; font-weight:600; padding:7px 13px; border-radius:9px; margin-bottom:6px;">
+                    เปิดหน้าเว็บที่เก็บไฟล์ &#8599;
+                  </a>
+                """
+
             cards.append(
                 f"""
                 <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background:#ffffff; border:1px solid #e2e8f0; border-left:4px solid #e11d48; border-radius:14px; margin-bottom:14px;">
                   <tr>
                     <td style="padding:16px 18px;">
                       <div style="margin-bottom:8px;">
-                        <span style="display:inline-block; background:#ffe4e6; color:#be123c; font-size:11px; font-weight:700; padding:3px 10px; border-radius:999px; letter-spacing:0.2px;">
+                        <span style="display:inline-block; background:{type_badge_bg}; color:{type_badge_color}; font-size:11px; font-weight:700; padding:3px 9px; border-radius:999px; margin-right:6px;">
+                          {type_label}
+                        </span>
+                        <span style="display:inline-block; background:#ffe4e6; color:#be123c; font-size:11px; font-weight:700; padding:3px 10px; border-radius:999px;">
                           &#9679; {safe_tag}
                         </span>
                       </div>
-                      <div style="font-size:16px; font-weight:700; color:#0f172a; line-height:1.4; margin-bottom:6px;">
+                      <div style="font-size:15px; font-weight:700; color:#0f172a; line-height:1.4; margin-bottom:5px;">
                         {idx}. {safe_name}
                       </div>
-                      <div style="font-size:14px; color:#475569; line-height:1.55; margin-bottom:12px;">
+                      {source_html}
+                      <div style="font-size:14px; color:#475569; line-height:1.55; margin-bottom:11px;">
                         {safe_reason}
                       </div>
-                      <div style="background:#f8fafc; border:1px solid #e2e8f0; border-radius:10px; padding:10px 12px; font-size:13px; color:#334155; line-height:1.5; margin-bottom:14px;">
+                      <div style="background:#f8fafc; border:1px solid #e2e8f0; border-radius:10px; padding:10px 12px; font-size:13px; color:#334155; line-height:1.5; margin-bottom:13px;">
                         <strong style="color:#0f172a;">คำแนะนำ:</strong> {safe_tip}
                       </div>
-                      <a href="{safe_url}" target="_blank" style="display:inline-block; background:#0f172a; color:#ffffff; text-decoration:none; font-size:13px; font-weight:600; padding:9px 16px; border-radius:9px;">
-                        เปิดตรวจหน้าเว็บ &#8594;
-                      </a>
+                      <div>{buttons_html}</div>
                     </td>
                   </tr>
                 </table>
                 """
             )
+
+        extra_note = ""
+        if hidden_count > 0:
+            extra_note = f"""
+              <div style="background:#fffbeb; border:1px solid #fde68a; border-radius:10px; padding:11px 14px; font-size:13px; color:#92400e; margin-bottom:14px;">
+                ยังมีรายการที่ต้องตรวจสอบอีก <strong>{hidden_count} รายการ</strong> (ดูรายชื่อครบทั้งหมดได้ที่หน้า GitHub Actions Log)
+              </div>
+            """
+
         issue_section_html = f"""
             <div style="margin-top:24px;">
               <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="margin-bottom:12px;">
@@ -322,10 +1001,11 @@ def build_email_html(
                 </tr>
               </table>
               {''.join(cards)}
+              {extra_note}
             </div>
         """
     else:
-        issue_section_html = """
+        issue_section_html = f"""
             <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="margin-top:22px; background:#ecfdf5; border:1px solid #a7f3d0; border-radius:16px;">
               <tr>
                 <td align="center" style="padding:26px 20px;">
@@ -333,29 +1013,34 @@ def build_email_html(
                     &#10003;
                   </div>
                   <div style="font-size:17px; font-weight:700; color:#065f46; margin-bottom:6px;">
-                    เว็บไซต์ทุกหน้าพร้อมใช้งาน 100%
+                    หน้าเว็บและไฟล์เอกสารทั้งหมดพร้อมใช้งาน 100%
                   </div>
                   <div style="font-size:14px; color:#047857; line-height:1.5;">
-                    ไม่พบลิงก์เสีย หน้าเว็บขัดข้อง หรือใบรับรองความปลอดภัยใกล้หมดอายุครับ
+                    ตรวจลึกครบ {total_pages} หน้าเว็บ และ {total_files} ไฟล์เอกสาร ไม่พบไฟล์เสีย ไฟล์ว่าง หรือลิงก์ขัดข้องครับ
                   </div>
                 </td>
               </tr>
             </table>
         """
 
-    if ok_count > 0 and issue_count > 0:
+    normal_note_html = ""
+    if total_ok > 0 and issue_count > 0:
         normal_note_html = f"""
             <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="margin-top:6px; background:#f0fdf4; border:1px solid #bbf7d0; border-radius:12px;">
               <tr>
                 <td style="padding:13px 16px; font-size:14px; color:#166534;">
                   <span style="display:inline-block; width:20px; height:20px; line-height:20px; text-align:center; border-radius:999px; background:#16a34a; color:#ffffff; font-size:12px; font-weight:700; margin-right:8px; vertical-align:middle;">&#10003;</span>
-                  <span style="vertical-align:middle;">เมนูอื่นอีก <strong>{ok_count} รายการ</strong> เปิดใช้งานได้ตามปกติทั้งหมด</span>
+                  <span style="vertical-align:middle;">หน้าเว็บอีก <strong>{ok_pages} หน้า</strong> และไฟล์เอกสารอีก <strong>{ok_files} ไฟล์</strong> เปิดใช้งานได้ตามปกติทั้งหมด</span>
                 </td>
               </tr>
             </table>
         """
-    else:
-        normal_note_html = ""
+
+    deep_badge_text = (
+        f"ตรวจลึกหน้า 1-2 ของ PDF แล้ว {pdf_deep_count} ไฟล์"
+        if HAS_PYPDF
+        else "ตรวจหัวไฟล์และขนาดไฟล์ทั้งหมด (เพิ่ม pypdf เพื่อเปิดตรวจหน้า 1-2)"
+    )
 
     issue_num_color = "#e11d48" if issue_count > 0 else "#64748b"
     issue_card_bg = "#fff1f2" if issue_count > 0 else "#f8fafc"
@@ -380,7 +1065,7 @@ def build_email_html(
               <table role="presentation" width="100%" cellspacing="0" cellpadding="0">
                 <tr>
                   <td style="font-size:11px; font-weight:700; letter-spacing:1.2px; color:#cbd5e1; text-transform:uppercase;">
-                    ANAMAI PLANNING &bull; WEB MONITOR
+                    ANAMAI PLANNING &bull; DEEP AUDIT
                   </td>
                   <td align="right">
                     <span style="display:inline-block; background:{pill_bg}; border:1px solid {pill_border}; color:#ffffff; font-size:12px; font-weight:700; padding:4px 12px; border-radius:999px;">
@@ -391,10 +1076,10 @@ def build_email_html(
               </table>
 
               <div style="font-size:23px; font-weight:700; line-height:1.3; margin-top:14px; color:#ffffff;">
-                รายงานสุขภาพเว็บไซต์
+                รายงานตรวจเว็บและไฟล์เอกสาร
               </div>
               <div style="font-size:14px; color:#e2e8f0; margin-top:6px; line-height:1.5;">
-                เมนู &ldquo;{html.escape(TARGET_MENU_NAME)}&rdquo; &bull; {html.escape(date_th)} เวลา {html.escape(time_th)}
+                เมนู &ldquo;{html.escape(TARGET_MENU_NAME)}&rdquo; (เจาะลึก 3 ชั้น) &bull; {html.escape(date_th)} เวลา {html.escape(time_th)}
               </div>
 
               <!-- HEALTH SCORE GLASS WIDGET -->
@@ -404,20 +1089,22 @@ def build_email_html(
                     <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="margin-bottom:10px;">
                       <tr>
                         <td style="font-size:13px; color:#e2e8f0; font-weight:600;">
-                          ความพร้อมใช้งานรวม
+                          ความพร้อมใช้งานรวม (หน้าเว็บ + ไฟล์)
                         </td>
                         <td align="right" style="font-size:20px; font-weight:700; color:{pct_color};">
                           {health_pct}%
                         </td>
                       </tr>
                     </table>
-                    <!-- Progress Track -->
                     <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background:rgba(255,255,255,0.18); border-radius:999px; overflow:hidden;">
                       <tr>
                         <td width="{bar_width}%" style="background:{bar_fill}; height:8px; line-height:8px; font-size:1px; border-radius:999px;">&nbsp;</td>
                         <td width="{100 - bar_width}%" style="height:8px; line-height:8px; font-size:1px;">&nbsp;</td>
                       </tr>
                     </table>
+                    <div style="font-size:11px; color:#cbd5e1; margin-top:9px;">
+                      {html.escape(deep_badge_text)}
+                    </div>
                   </td>
                 </tr>
               </table>
@@ -428,16 +1115,16 @@ def build_email_html(
           <tr>
             <td style="padding:24px 26px 26px 26px;">
 
-              <!-- BENTO KPI CARDS -->
+              <!-- BENTO KPI CARDS (3 COLUMNS: PAGES / FILES / ISSUES) -->
               <table role="presentation" width="100%" cellspacing="0" cellpadding="0">
                 <tr>
                   <td width="33.33%" style="padding-right:6px;">
                     <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background:#f8fafc; border:1px solid #e2e8f0; border-radius:14px;">
                       <tr>
                         <td align="center" style="padding:15px 8px;">
-                          <div style="font-size:12px; font-weight:600; color:#64748b; margin-bottom:4px;">ตรวจทั้งหมด</div>
-                          <div style="font-size:26px; font-weight:700; color:#0f172a; line-height:1.1;">{total}</div>
-                          <div style="font-size:11px; color:#94a3b8; margin-top:4px;">รายการ</div>
+                          <div style="font-size:12px; font-weight:600; color:#64748b; margin-bottom:4px;">หน้าเว็บที่ตรวจ</div>
+                          <div style="font-size:24px; font-weight:700; color:#0f172a; line-height:1.1;">{ok_pages}/{total_pages}</div>
+                          <div style="font-size:11px; color:#64748b; margin-top:4px;">ปกติ / ทั้งหมด</div>
                         </td>
                       </tr>
                     </table>
@@ -446,9 +1133,9 @@ def build_email_html(
                     <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background:#f0fdf4; border:1px solid #bbf7d0; border-radius:14px;">
                       <tr>
                         <td align="center" style="padding:15px 8px;">
-                          <div style="font-size:12px; font-weight:600; color:#15803d; margin-bottom:4px;">ใช้งานได้ปกติ</div>
-                          <div style="font-size:26px; font-weight:700; color:#15803d; line-height:1.1;">{ok_count}</div>
-                          <div style="font-size:11px; color:#4ade80; margin-top:4px;">พร้อมใช้งาน</div>
+                          <div style="font-size:12px; font-weight:600; color:#15803d; margin-bottom:4px;">ไฟล์เอกสารย่อย</div>
+                          <div style="font-size:24px; font-weight:700; color:#15803d; line-height:1.1;">{ok_files}/{total_files}</div>
+                          <div style="font-size:11px; color:#16a34a; margin-top:4px;">เปิดได้ / ทั้งหมด</div>
                         </td>
                       </tr>
                     </table>
@@ -458,8 +1145,8 @@ def build_email_html(
                       <tr>
                         <td align="center" style="padding:15px 8px;">
                           <div style="font-size:12px; font-weight:600; color:{issue_num_color}; margin-bottom:4px;">ต้องตรวจสอบ</div>
-                          <div style="font-size:26px; font-weight:700; color:{issue_num_color}; line-height:1.1;">{issue_count}</div>
-                          <div style="font-size:11px; color:{issue_num_color}; opacity:0.8; margin-top:4px;">{"ควรเช็กด่วน" if issue_count > 0 else "ไม่มีปัญหา"}</div>
+                          <div style="font-size:24px; font-weight:700; color:{issue_num_color}; line-height:1.1;">{issue_count}</div>
+                          <div style="font-size:11px; color:{issue_num_color}; opacity:0.85; margin-top:4px;">{"ควรเช็กด่วน" if issue_count > 0 else "ไม่พบจุดเสีย"}</div>
                         </td>
                       </tr>
                     </table>
@@ -467,15 +1154,15 @@ def build_email_html(
                 </tr>
               </table>
 
-              <!-- TELEMETRY STRIP (SPEED + HTTPS) -->
+              <!-- TELEMETRY STRIP -->
               <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="margin-top:12px;">
                 <tr>
                   <td width="50%" style="padding-right:6px;">
                     <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background:#f8fafc; border:1px solid #e2e8f0; border-radius:14px;">
                       <tr>
                         <td style="padding:13px 14px;">
-                          <div style="font-size:11px; font-weight:700; color:#64748b; letter-spacing:0.3px; margin-bottom:4px;">
-                            ความเร็วการเปิดเว็บ
+                          <div style="font-size:11px; font-weight:700; color:#64748b; margin-bottom:4px;">
+                            ความเร็วการตอบสนอง
                           </div>
                           <div style="font-size:14px; font-weight:700; color:#0f172a;">
                             <span style="color:{speed_dot};">&#9679;</span>&nbsp;{html.escape(speed_label)}
@@ -491,7 +1178,7 @@ def build_email_html(
                     <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background:#f8fafc; border:1px solid #e2e8f0; border-radius:14px;">
                       <tr>
                         <td style="padding:13px 14px;">
-                          <div style="font-size:11px; font-weight:700; color:#64748b; letter-spacing:0.3px; margin-bottom:4px;">
+                          <div style="font-size:11px; font-weight:700; color:#64748b; margin-bottom:4px;">
                             ความปลอดภัย (HTTPS)
                           </div>
                           <div style="font-size:14px; font-weight:700; color:#0f172a;">
@@ -519,7 +1206,7 @@ def build_email_html(
                 เปิดหน้าหลักเว็บไซต์กองแผนงาน &#8599;
               </a>
               <div style="font-size:12px; color:#94a3b8; line-height:1.6;">
-                ส่งรายงานอัตโนมัติทุกเช้า &bull; ตรวจสอบเฉพาะเว็บไซต์ในความดูแลของฝ่าย (planning.anamai.moph.go.th)
+                ระบบตรวจเอกสารอัตโนมัติ &bull; เฉพาะโดเมนในความดูแลของฝ่าย (planning.anamai.moph.go.th)
               </div>
             </td>
           </tr>
@@ -535,36 +1222,33 @@ def build_email_html(
 def build_email_plain(
     date_th: str,
     time_th: str,
-    total: int,
-    ok_count: int,
+    total_pages: int,
+    ok_pages: int,
+    total_files: int,
+    ok_files: int,
     issue_items: list,
     min_ssl_days,
-    avg_sec,
 ):
-    health_pct = round((ok_count / total) * 100, 1) if total > 0 else 0.0
-    speed_label, _, speed_sub = summarize_speed(avg_sec)
     lines = [
-        f"รายงานสุขภาพเว็บไซต์ เมนู '{TARGET_MENU_NAME}'",
+        f"รายงานตรวจเว็บและไฟล์เอกสาร เมนู '{TARGET_MENU_NAME}'",
         f"ประจำวันที่ {date_th} เวลา {time_th}",
-        f"ความพร้อมใช้งานรวม: {health_pct}% (ปกติ {ok_count}/{total} | ต้องตรวจสอบ {len(issue_items)})",
-        f"ความเร็วเฉลี่ย: {speed_label} ({speed_sub})",
+        f"หน้าเว็บ: ปกติ {ok_pages}/{total_pages} | ไฟล์เอกสารย่อย: ปกติ {ok_files}/{total_files} | ต้องตรวจสอบ: {len(issue_items)}",
         "",
     ]
     if issue_items:
         lines.append("รายการที่ควรตรวจสอบ:")
         for idx, item in enumerate(issue_items, start=1):
-            lines.append(f"{idx}. [{item['tag']}] {item['name']}")
+            label = "ไฟล์" if item["item_type"] == "file" else "หน้าเว็บ"
+            lines.append(f"{idx}. [{label} | {item['tag']}] {item['name']}")
+            if item.get("source_page_name"):
+                lines.append(f"   อยู่ในหน้า: {item['source_page_name']}")
             lines.append(f"   สาเหตุ: {item['reason']}")
-            lines.append(f"   คำแนะนำ: {item['tip']}")
             lines.append(f"   ลิงก์: {item['url']}")
-        lines.append("")
-        if ok_count > 0:
-            lines.append(f"เมนูอื่นอีก {ok_count} รายการ เปิดใช้งานได้ตามปกติทั้งหมด")
     else:
-        lines.append("เว็บไซต์ทุกหน้าพร้อมใช้งาน 100% ไม่พบลิงก์เสีย")
+        lines.append("หน้าเว็บและไฟล์เอกสารทั้งหมดพร้อมใช้งาน 100%")
 
     if min_ssl_days is not None:
-        lines.append(f"ความปลอดภัยเว็บไซต์ (HTTPS): ใช้งานได้อีก {min_ssl_days} วัน")
+        lines.append(f"\nความปลอดภัยเว็บไซต์ (HTTPS): ใช้งานได้อีก {min_ssl_days} วัน")
 
     return "\n".join(lines)
 
@@ -588,93 +1272,249 @@ def send_morning_email(subject: str, plain_body: str, html_body: str):
 
 
 def main():
-    targets = crawl_download_menu(BASE_URL)
-    total = len(targets)
+    session = create_session()
     print(
-        f"กำลังตรวจสอบลิงก์ที่มี '{REQUIRED_DOMAIN_KEYWORD}' ทั้งหมด {total} รายการ",
+        f"สถานะโหมดตรวจ PDF หน้า 1-2 (pypdf): {'เปิดใช้งาน' if HAS_PYPDF else 'ยังไม่ได้ติดตั้ง pypdf (ตรวจหัวไฟล์+ขนาดแทน)'}",
         flush=True,
     )
 
+    # 1. ดึงลิงก์เมนูและเมนูย่อยทั้งหมดภายใต้ "ดาวน์โหลดเอกสาร"
+    menu_targets = crawl_download_menu(session, BASE_URL)
+
+    # 2. เช็ก SSL ของโดเมน HTTPS ที่พบ
     https_domains = sorted(
-        {t["domain"] for t in targets if t["url"].startswith("https://") and t["domain"]}
+        {t["domain"] for t in menu_targets if t["url"].startswith("https://") and t["domain"]}
     )
     ssl_cache = {}
     with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
-        future_to_domain = {
-            executor.submit(check_ssl_days_left, d): d for d in https_domains
-        }
-        for future in as_completed(future_to_domain):
-            d = future_to_domain[future]
-            ssl_cache[d] = future.result()
+        fut_map = {executor.submit(check_ssl_days_left, d): d for d in https_domains}
+        for fut in as_completed(fut_map):
+            ssl_cache[fut_map[fut]] = fut.result()
 
-    results = [None] * total
-    completed = 0
+    valid_ssl_days = [d for d in ssl_cache.values() if d is not None]
+    min_ssl_days = min(valid_ssl_days) if valid_ssl_days else None
+
+    visited_pages = {BASE_URL}
+    for t in menu_targets:
+        visited_pages.add(t["url"])
+
+    total_pages = 0
+    ok_pages = 0
+    total_files = 0
+    ok_files = 0
+    pdf_deep_count = 0
+    valid_secs = []
+    issue_items = []
+
+    discovered_subpages = []
+    seen_subpage_urls = set(visited_pages)
+    discovered_files = []
+    seen_file_urls = set()
+
+    # 3. ขั้นที่ 2: สแกนหน้าเมนูหลัก/เมนูย่อยทั้งหมด เพื่อเช็กหน้าเว็บและดึงรายการย่อย+ไฟล์
+    print(f"[ขั้นที่ 2] กำลังสแกนหน้าหมวดหมู่ในเมนู {len(menu_targets)} หน้า ...", flush=True)
     with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
-        future_to_idx = {
-            executor.submit(check_url_status, item["url"]): idx
-            for idx, item in enumerate(targets)
+        fut_to_item = {
+            executor.submit(fetch_and_scan_page, session, item, True): item
+            for item in menu_targets
         }
-        for future in as_completed(future_to_idx):
-            idx = future_to_idx[future]
-            status, sec, err = future.result()
-            results[idx] = (status, sec, err)
-            completed += 1
-            item = targets[idx]
-            print(
-                f"[{completed}/{total}] {status} | {sec if sec is not None else '-'}s | {item['name']}",
-                flush=True,
-            )
+        for fut in as_completed(fut_to_item):
+            item = fut_to_item[fut]
+            res = fut.result()
+            if isinstance(res.get("elapsed_sec"), (int, float)):
+                valid_secs.append(res["elapsed_sec"])
+
+            if res["kind"] == "direct_file":
+                total_files += 1
+                seen_file_urls.add(item["url"])
+                if res.get("pdf_deep"):
+                    pdf_deep_count += 1
+                if res["ok"]:
+                    ok_files += 1
+                else:
+                    issue_items.append(
+                        {
+                            "item_type": "file",
+                            "name": item["name"],
+                            "url": item["url"],
+                            "source_page_name": f"เมนู {TARGET_MENU_NAME}",
+                            "source_page_url": BASE_URL,
+                            "tag": res["tag"],
+                            "reason": res["reason"],
+                            "tip": res["tip"],
+                        }
+                    )
+            else:
+                total_pages += 1
+                if res["ok"]:
+                    ok_pages += 1
+                    for f in res["files"]:
+                        if f["url"] not in seen_file_urls and len(discovered_files) < MAX_TOTAL_FILES:
+                            seen_file_urls.add(f["url"])
+                            discovered_files.append(f)
+                    for sp in res["subpages"]:
+                        if sp["url"] not in seen_subpage_urls and len(discovered_subpages) < MAX_TOTAL_SUBPAGES:
+                            seen_subpage_urls.add(sp["url"])
+                            discovered_subpages.append(sp)
+                else:
+                    issue_items.append(
+                        {
+                            "item_type": "page",
+                            "name": item["name"],
+                            "url": item["url"],
+                            "source_page_name": f"เมนู {TARGET_MENU_NAME}",
+                            "source_page_url": BASE_URL,
+                            "tag": res["tag"],
+                            "reason": res["reason"],
+                            "tip": res["tip"],
+                        }
+                    )
+
+    # 4. ขั้นที่ 3: เจาะเข้าไปในหน้ารายการย่อย (เช่น ปีงบประมาณ 2570, 2569...) เพื่อดึงไฟล์ดาวน์โหลดข้างใน
+    print(f"[ขั้นที่ 3] พบหน้ารายการย่อย {len(discovered_subpages)} หน้า — กำลังเข้าไปดึงไฟล์ดาวน์โหลด ...", flush=True)
+    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
+        fut_to_sp = {
+            executor.submit(fetch_and_scan_page, session, sp, False): sp
+            for sp in discovered_subpages
+        }
+        for fut in as_completed(fut_to_sp):
+            sp = fut_to_sp[fut]
+            res = fut.result()
+            if isinstance(res.get("elapsed_sec"), (int, float)):
+                valid_secs.append(res["elapsed_sec"])
+
+            if res["kind"] == "direct_file":
+                total_files += 1
+                seen_file_urls.add(sp["url"])
+                if res.get("pdf_deep"):
+                    pdf_deep_count += 1
+                if res["ok"]:
+                    ok_files += 1
+                else:
+                    issue_items.append(
+                        {
+                            "item_type": "file",
+                            "name": sp["name"],
+                            "url": sp["url"],
+                            "source_page_name": sp.get("parent_menu", ""),
+                            "source_page_url": sp.get("parent_url", ""),
+                            "tag": res["tag"],
+                            "reason": res["reason"],
+                            "tip": res["tip"],
+                        }
+                    )
+            else:
+                total_pages += 1
+                if res["ok"]:
+                    ok_pages += 1
+                    for f in res["files"]:
+                        if f["url"] not in seen_file_urls and len(discovered_files) < MAX_TOTAL_FILES:
+                            seen_file_urls.add(f["url"])
+                            discovered_files.append(f)
+                else:
+                    issue_items.append(
+                        {
+                            "item_type": "page",
+                            "name": sp["name"],
+                            "url": sp["url"],
+                            "source_page_name": sp.get("parent_menu", ""),
+                            "source_page_url": sp.get("parent_url", ""),
+                            "tag": res["tag"],
+                            "reason": res["reason"],
+                            "tip": res["tip"],
+                        }
+                    )
+
+    # 5. ขั้นที่ 4: ตรวจไฟล์เอกสารย่อยทุกไฟล์แบบละเอียด (ขนาด + หัวไฟล์ + หน้า 1-2 PDF)
+    print(f"[ขั้นที่ 4] พบไฟล์เอกสารย่อยทั้งหมด {len(discovered_files)} ไฟล์ — กำลังตรวจความสมบูรณ์ทีละไฟล์ ...", flush=True)
+    completed_files = 0
+    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
+        fut_to_file = {
+            executor.submit(check_file_deep, session, f): f
+            for f in discovered_files
+        }
+        for fut in as_completed(fut_to_file):
+            f = fut_to_file[fut]
+            res = fut.result()
+            completed_files += 1
+            total_files += 1
+
+            if isinstance(res.get("elapsed_sec"), (int, float)):
+                valid_secs.append(res["elapsed_sec"])
+            if res.get("pdf_deep"):
+                pdf_deep_count += 1
+
+            if res["ok"]:
+                ok_files += 1
+                print(
+                    f"  [ไฟล์ {completed_files}/{len(discovered_files)}] ผ่าน ({format_size(res['size_bytes'])}) | {res['note']} | {f['name'][:50]}",
+                    flush=True,
+                )
+            else:
+                print(
+                    f"  [ไฟล์ {completed_files}/{len(discovered_files)}] พบปัญหา: {res['tag']} | {f['name'][:50]} -> {f['url']}",
+                    flush=True,
+                )
+                issue_items.append(
+                    {
+                        "item_type": "file",
+                        "name": f["name"],
+                        "url": f["url"],
+                        "source_page_name": f.get("source_page_name", ""),
+                        "source_page_url": f.get("source_page_url", ""),
+                        "tag": res["tag"],
+                        "reason": res["reason"],
+                        "tip": res["tip"],
+                    }
+                )
+
+    # เตือนเรื่อง SSL ใกล้หมดอายุถ้าเหลือน้อยกว่าหรือเท่ากับ 30 วัน
+    if min_ssl_days is not None and min_ssl_days <= 30:
+        issue_items.insert(
+            0,
+            {
+                "item_type": "page",
+                "name": "ใบรับรองความปลอดภัยเว็บไซต์ (HTTPS / SSL)",
+                "url": BASE_URL,
+                "source_page_name": "ทั้งเว็บไซต์กองแผนงาน",
+                "source_page_url": BASE_URL,
+                "tag": "ใบรับรองใกล้หมดอายุ",
+                "reason": f"ใบรับรองความปลอดภัย (HTTPS) เหลือเวลาใช้งานอีก {min_ssl_days} วัน",
+                "tip": "แจ้งฝ่ายไอทีเตรียมต่ออายุใบรับรองก่อนครบกำหนด",
+            },
+        )
 
     now_th = datetime.now(TH_TZ)
     date_th, time_th = format_thai_datetime(now_th)
-
-    ok_count = 0
-    issue_items = []
-    valid_secs = []
-
-    for item, (status, sec, err) in zip(targets, results):
-        if isinstance(sec, (int, float)):
-            valid_secs.append(sec)
-
-        domain = item["domain"] if item["url"].startswith("https://") else ""
-        ssl_days = ssl_cache.get(domain)
-
-        is_ok = isinstance(status, int) and 200 <= status < 400
-        ssl_warning = ssl_days is not None and ssl_days <= 30
-
-        if is_ok and not ssl_warning:
-            ok_count += 1
-        else:
-            tag, reason, tip = translate_issue_detail(status, err, ssl_days, item["url"])
-            issue_items.append(
-                {
-                    "name": item["name"],
-                    "url": item["url"],
-                    "tag": tag,
-                    "reason": reason,
-                    "tip": tip,
-                }
-            )
-
-    valid_ssl_days = [days for days in ssl_cache.values() if days is not None]
-    min_ssl_days = min(valid_ssl_days) if valid_ssl_days else None
     avg_sec = (sum(valid_secs) / len(valid_secs)) if valid_secs else None
 
     issue_count = len(issue_items)
     if issue_count == 0:
-        subject = f"[ปกติ 100%] รายงานสุขภาพเว็บเมนู{TARGET_MENU_NAME} ({date_th})"
+        subject = f"[ปกติ 100%] ตรวจเว็บและไฟล์ {total_files} ไฟล์ เมนู{TARGET_MENU_NAME} ({date_th})"
     else:
-        subject = f"[พบ {issue_count} จุดต้องเช็ก] รายงานสุขภาพเว็บเมนู{TARGET_MENU_NAME} ({date_th})"
+        subject = f"[พบ {issue_count} จุดต้องเช็ก] ตรวจเว็บและไฟล์ เมนู{TARGET_MENU_NAME} ({date_th})"
 
     plain_body = build_email_plain(
-        date_th, time_th, total, ok_count, issue_items, min_ssl_days, avg_sec
+        date_th, time_th, total_pages, ok_pages, total_files, ok_files, issue_items, min_ssl_days
     )
     html_body = build_email_html(
-        date_th, time_th, total, ok_count, issue_items, min_ssl_days, avg_sec
+        date_th,
+        time_th,
+        total_pages,
+        ok_pages,
+        total_files,
+        ok_files,
+        pdf_deep_count,
+        issue_items,
+        min_ssl_days,
+        avg_sec,
     )
 
     send_morning_email(subject, plain_body, html_body)
-    print(f"เสร็จสมบูรณ์! ตรวจครบ {total} รายการ และส่งรายงานแบบ Dashboard แล้ว", flush=True)
+    print(
+        f"เสร็จสมบูรณ์! ตรวจหน้าเว็บ {ok_pages}/{total_pages} หน้า และไฟล์เอกสาร {ok_files}/{total_files} ไฟล์ (PDF เปิดอ่านหน้า 1-2: {pdf_deep_count} ไฟล์)",
+        flush=True,
+    )
 
 
 if __name__ == "__main__":
