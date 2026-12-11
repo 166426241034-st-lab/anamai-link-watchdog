@@ -70,13 +70,27 @@ HEADERS = {
     "Accept-Language": "th-TH,th;q=0.9,en-US;q=0.8,en;q=0.7",
 }
 
+BROWSER_FILE_HEADERS = {
+    "User-Agent": HEADERS["User-Agent"],
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,application/pdf,*/*;q=0.8",
+    "Accept-Language": "th-TH,th;q=0.9,en-US;q=0.8,en;q=0.7",
+    "Cache-Control": "no-cache",
+    "Pragma": "no-cache",
+    "Sec-Fetch-Dest": "document",
+    "Sec-Fetch-Mode": "navigate",
+    "Sec-Fetch-Site": "same-origin",
+    "Upgrade-Insecure-Requests": "1",
+}
+
 TH_TZ = timezone(timedelta(hours=7))
 
 MAX_WORKERS = 3
+FILE_CHECK_WORKERS = 2  # ลดการยิงไฟล์พร้อมกันไม่ให้เซิร์ฟเวอร์พ่น 500 ชั่วขณะ
+POLITE_DELAY_SEC = 0.35  # หน่วงจังหวะสุภาพระหว่างตรวจแต่ละไฟล์
 PAGE_TIMEOUT = (6, 15)
-FILE_TIMEOUT = (6, 20)
+FILE_TIMEOUT = (8, 25)
 RETRY_STATUSES = {429, 500, 502, 503, 504}
-RETRY_DELAY_SEC = 1.8
+RETRY_DELAY_SEC = 2.5
 
 MAX_SUBPAGES_PER_MENU = 25
 MAX_TOTAL_SUBPAGES = 250
@@ -686,7 +700,7 @@ def inspect_file_response(resp, url: str):
             "reason": (
                 "ไม่พบไฟล์เอกสารนี้บนเซิร์ฟเวอร์ (อาจถูกลบหรือเปลี่ยนชื่อไฟล์แล้ว)"
                 if status == 404
-                else "ระบบเซิร์ฟเวอร์ขัดข้องเมื่อสั่งดาวน์โหลดไฟล์นี้ (ลองยิงซ้ำแล้วยังขึ้นรหัสเดิม)"
+                else f"ระบบเซิร์ฟเวอร์ขัดข้องเมื่อสั่งดาวน์โหลดไฟล์นี้ (ลองยิงซ้ำหลายรอบและทดสอบเดี่ยวแล้วยังขึ้นรหัส {status})"
             ),
             "tip": "เปิดหน้าเว็บที่เก็บไฟล์แล้วลองกดปุ่มดาวน์โหลดรายการนี้ หากโหลดไม่ได้ให้ลบหรืออัปโหลดไฟล์ใหม่ในระบบหลังบ้าน",
             "note": "",
@@ -939,29 +953,41 @@ def inspect_file_response(resp, url: str):
     }
 
 
-def check_file_deep(session, file_item: dict):
+def check_file_deep(session, file_item: dict, polite_pause: bool = True):
+    """ตรวจไฟล์ลึกพร้อมระบบ Retry 3 รอบ + สลับ Session ใหม่เมื่อเจอ 500 ชั่วขณะ"""
+    if polite_pause and POLITE_DELAY_SEC > 0:
+        time.sleep(POLITE_DELAY_SEC)
+
     url = file_item["url"]
-    req_headers = {}
+    base_headers = {}
     if file_item.get("source_page_url"):
-        req_headers["Referer"] = file_item["source_page_url"]
+        base_headers["Referer"] = file_item["source_page_url"]
 
     last_result = None
-    for attempt in range(2):
+    backoff_delays = (3.0, 6.5)
+
+    for attempt in range(3):
+        use_fresh_client = attempt == 2
+        req_headers = dict(BROWSER_FILE_HEADERS if use_fresh_client else base_headers)
+        if file_item.get("source_page_url"):
+            req_headers["Referer"] = file_item["source_page_url"]
+
         try:
-            with session.get(
+            requester = requests if use_fresh_client else session
+            with requester.get(
                 url,
                 headers=req_headers,
                 timeout=FILE_TIMEOUT,
                 allow_redirects=True,
                 stream=True,
             ) as resp:
-                if resp.status_code in RETRY_STATUSES and attempt == 0:
-                    time.sleep(RETRY_DELAY_SEC)
+                if resp.status_code in RETRY_STATUSES and attempt < 2:
+                    time.sleep(backoff_delays[attempt])
                     continue
                 return inspect_file_response(resp, url)
         except requests.Timeout:
-            if attempt == 0:
-                time.sleep(RETRY_DELAY_SEC)
+            if attempt < 2:
+                time.sleep(backoff_delays[attempt])
                 continue
             last_result = {
                 "ok": False,
@@ -970,15 +996,15 @@ def check_file_deep(session, file_item: dict):
                 "size_bytes": None,
                 "cd_filename": "",
                 "tag": "โหลดไฟล์ช้าเกินกำหนด",
-                "reason": f"ไฟล์ไม่ตอบสนองภายใน {FILE_TIMEOUT[1]} วินาที (ลองซ้ำแล้วยังค้าง)",
+                "reason": f"ไฟล์ไม่ตอบสนองภายใน {FILE_TIMEOUT[1]} วินาที (ลองซ้ำ 3 รอบแล้วยังค้าง)",
                 "tip": "ลองกดทดสอบดาวน์โหลดไฟล์ด้วยตัวเอง หากโหลดไม่ได้ให้แจ้งผู้ดูแลระบบ",
                 "note": "",
                 "pdf_deep": False,
                 "priority": 2,
             }
         except Exception as e:
-            if attempt == 0:
-                time.sleep(RETRY_DELAY_SEC)
+            if attempt < 2:
+                time.sleep(backoff_delays[attempt])
                 continue
             err_lower = str(e).lower()
             tag = "เชื่อมต่อไฟล์ไม่ได้"
@@ -1070,7 +1096,7 @@ def fetch_and_scan_page(session, page_item: dict, discover_subpages: bool = True
     if page_item.get("parent_url"):
         req_headers["Referer"] = page_item["parent_url"]
 
-    for attempt in range(2):
+    for attempt in range(3):
         try:
             with session.get(
                 url,
@@ -1080,8 +1106,8 @@ def fetch_and_scan_page(session, page_item: dict, discover_subpages: bool = True
                 stream=True,
             ) as resp:
                 status = resp.status_code
-                if status in RETRY_STATUSES and attempt == 0:
-                    time.sleep(RETRY_DELAY_SEC)
+                if status in RETRY_STATUSES and attempt < 2:
+                    time.sleep(RETRY_DELAY_SEC * (attempt + 1))
                     continue
 
                 elapsed_sec = round(resp.elapsed.total_seconds(), 2)
@@ -1220,8 +1246,8 @@ def fetch_and_scan_page(session, page_item: dict, discover_subpages: bool = True
             }
 
         except requests.Timeout:
-            if attempt == 0:
-                time.sleep(RETRY_DELAY_SEC)
+            if attempt < 2:
+                time.sleep(RETRY_DELAY_SEC * (attempt + 1))
                 continue
             tag, reason, tip, prio = translate_page_error("TIMEOUT", "", url)
             return {
@@ -1237,8 +1263,8 @@ def fetch_and_scan_page(session, page_item: dict, discover_subpages: bool = True
                 "files": [],
             }
         except Exception as e:
-            if attempt == 0:
-                time.sleep(RETRY_DELAY_SEC)
+            if attempt < 2:
+                time.sleep(RETRY_DELAY_SEC * (attempt + 1))
                 continue
             tag, reason, tip, prio = translate_page_error("ERROR", str(e)[:200], url)
             return {
@@ -1331,7 +1357,6 @@ def build_hud_gauge_panel(
     if all_good:
         active_segments = total_segments
     elif active_segments >= total_segments:
-        # กรณียังไม่ถึง 100% เว้นช่องสุดท้ายไว้ 1 ช่องเพื่อให้เห็นความต่างชัดเจน
         active_segments = total_segments - 1
 
     segment_cells = []
@@ -1440,7 +1465,6 @@ def build_email_html(
     all_good = issue_count == 0
     health_pct = round((total_ok / total_checked) * 100, 1) if total_checked > 0 else 0.0
 
-    # สถานะหัวรายงาน (โทนโปร่งสะอาดตา)
     if all_good:
         pill_bg = "#ecfdf5"
         pill_border = "#a7f3d0"
@@ -1456,7 +1480,6 @@ def build_email_html(
 
     speed_label, speed_dot, speed_sub, signal_level = summarize_speed(avg_sec)
 
-    # ขีดสัญญาณความเร็ว 4 ระดับ (Light Mode)
     signal_bars = []
     bar_heights = (6, 10, 14, 18)
     for lvl_idx, h_px in enumerate(bar_heights, start=1):
@@ -1991,6 +2014,7 @@ def main():
                     issue_items.append(
                         {
                             "item_type": "file",
+                            "raw_status": res.get("status"),
                             "name": fix_thai_typos(res.get("cd_filename") or item["name"]),
                             "url": item["url"],
                             "file_ref": get_url_file_ref(item["url"]),
@@ -2020,6 +2044,7 @@ def main():
                     issue_items.append(
                         {
                             "item_type": "page",
+                            "raw_status": res.get("status"),
                             "name": fix_thai_typos(item["name"]),
                             "url": item["url"],
                             "file_ref": "",
@@ -2057,6 +2082,7 @@ def main():
                     issue_items.append(
                         {
                             "item_type": "file",
+                            "raw_status": res.get("status"),
                             "name": fix_thai_typos(res.get("cd_filename") or sp["name"]),
                             "url": sp["url"],
                             "file_ref": get_url_file_ref(sp["url"]),
@@ -2082,6 +2108,7 @@ def main():
                     issue_items.append(
                         {
                             "item_type": "page",
+                            "raw_status": res.get("status"),
                             "name": fix_thai_typos(sp["name"]),
                             "url": sp["url"],
                             "file_ref": "",
@@ -2098,9 +2125,9 @@ def main():
 
     print(f"[ขั้นที่ 4] พบไฟล์เอกสารย่อยทั้งหมด {len(discovered_files)} ไฟล์ — กำลังตรวจความสมบูรณ์ทีละไฟล์ ...", flush=True)
     completed_files = 0
-    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
+    with ThreadPoolExecutor(max_workers=FILE_CHECK_WORKERS) as executor:
         fut_to_file = {
-            executor.submit(check_file_deep, session, f): f
+            executor.submit(check_file_deep, session, f, True): f
             for f in discovered_files
         }
         for fut in as_completed(fut_to_file):
@@ -2131,6 +2158,7 @@ def main():
                 issue_items.append(
                     {
                         "item_type": "file",
+                        "raw_status": res.get("status"),
                         "name": display_name,
                         "url": f["url"],
                         "file_ref": f.get("file_ref") or get_url_file_ref(f["url"]),
@@ -2144,6 +2172,55 @@ def main():
                         "priority": res.get("priority", 1),
                     }
                 )
+
+    # [ขั้นที่ 5] ตรวจซ้ำแบบเดี่ยวเฉพาะรายการที่ขึ้น 500/502/503/504/429/TIMEOUT เพื่อตัดปัญหาเซิร์ฟเวอร์สำลักชั่วขณะ
+    transient_candidates = [
+        it for it in issue_items if it.get("raw_status") in RETRY_STATUSES or it.get("raw_status") == "TIMEOUT"
+    ]
+    if transient_candidates:
+        print(
+            f"[ขั้นที่ 5] พัก 5 วินาที แล้วทดสอบเปิดเดี่ยวซ้ำเฉพาะรายการที่ติด 500/ช้า ({len(transient_candidates)} รายการ) ...",
+            flush=True,
+        )
+        time.sleep(5.0)
+        fresh_session = create_session()
+        confirmed_issues = []
+        for it in issue_items:
+            if it not in transient_candidates:
+                confirmed_issues.append(it)
+                continue
+
+            time.sleep(1.0)
+            if it["item_type"] == "file":
+                recheck = check_file_deep(
+                    fresh_session,
+                    {"url": it["url"], "source_page_url": it.get("source_page_url", "")},
+                    polite_pause=False,
+                )
+                if recheck["ok"]:
+                    ok_files += 1
+                    if recheck.get("pdf_deep"):
+                        pdf_deep_count += 1
+                    print(f"  [ตรวจซ้ำยืนยัน] เปิดได้ปกติแล้ว (ตัดออกจากรายการเสีย): {it['name'][:65]}", flush=True)
+                else:
+                    it["tag"] = recheck["tag"]
+                    it["reason"] = recheck["reason"]
+                    confirmed_issues.append(it)
+            else:
+                recheck = fetch_and_scan_page(
+                    fresh_session,
+                    {"name": it["name"], "url": it["url"], "parent_url": it.get("source_page_url", BASE_URL)},
+                    discover_subpages=False,
+                )
+                if recheck["ok"]:
+                    ok_pages += 1
+                    print(f"  [ตรวจซ้ำยืนยัน] หน้าเว็บเปิดได้ปกติแล้ว (ตัดออกจากรายการเสีย): {it['name'][:65]}", flush=True)
+                else:
+                    it["tag"] = recheck["tag"]
+                    it["reason"] = recheck["reason"]
+                    confirmed_issues.append(it)
+
+        issue_items = confirmed_issues
 
     if min_ssl_days is not None and min_ssl_days <= 30:
         issue_items.insert(
