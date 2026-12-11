@@ -157,35 +157,69 @@ def check_ssl_days_left(domain: str):
         return None
 
 
-def translate_issue_reason(status, err: str, ssl_days, url: str):
-    reasons = []
+def translate_issue_detail(status, err: str, ssl_days, url: str):
     err_lower = (err or "").lower()
+    tag = "ต้องตรวจสอบ"
+    reason = "พบความผิดปกติในการเข้าถึงหน้าเว็บ"
+    tip = "กดปุ่มด้านล่างเพื่อลองเปิดหน้าเว็บด้วยตัวเอง หากยังเปิดไม่ได้ให้แจ้งผู้ดูแลระบบ"
 
     if status == "TIMEOUT":
-        reasons.append("หน้าเว็บโหลดช้าผิดปกติหรือไม่ตอบสนอง")
+        tag = "โหลดช้าเกินกำหนด"
+        reason = "หน้าเว็บไม่ตอบสนองภายในเวลาที่กำหนด หรือเซิร์ฟเวอร์อาจกำลังทำงานหนัก"
+        tip = "ลองกดเปิดดูอีกครั้ง หากเปิดไม่ได้หรือหมุนค้างนาน ให้แจ้งฝ่ายดูแลระบบตรวจสอบเซิร์ฟเวอร์"
     elif isinstance(status, int):
         if status == 404:
-            reasons.append("ไม่พบหน้าเว็บนี้ (ลิงก์อาจถูกลบหรือเปลี่ยนที่อยู่)")
+            tag = "ไม่พบหน้าเว็บ"
+            reason = "ลิงก์ปลายทางอาจถูกลบ เปลี่ยนชื่อ หรือย้ายที่อยู่เอกสารแล้ว"
+            tip = "ตรวจสอบลิงก์ในระบบหลังบ้าน แล้วอัปเดตลิงก์เมนูให้ชี้ไปยังหน้าเอกสารใหม่"
         elif status == 403:
-            reasons.append("ถูกจำกัดสิทธิ์ ไม่สามารถเข้าดูหน้าเว็บได้")
+            tag = "จำกัดสิทธิ์การเข้าถึง"
+            reason = "หน้าเว็บไม่อนุญาตให้เข้าดูจากภายนอก หรือมีการตั้งค่าป้องกันการเข้าถึงไว้"
+            tip = "ลองเปิดผ่านเครือข่ายภายในหน่วยงาน หากบุคคลทั่วไปควรเข้าได้ให้ตรวจสอบสิทธิ์หน้าเว็บ"
         elif 500 <= status < 600:
-            reasons.append("ระบบหน้าเว็บขัดข้องชั่วคราว")
+            tag = "ระบบหน้าเว็บขัดข้อง"
+            reason = "เครื่องเซิร์ฟเวอร์ของหน้าเว็บนี้กำลังมีปัญหาชั่วคราว"
+            tip = "รอสักครู่แล้วลองเปิดใหม่ หากยังเข้าไม่ได้ให้แจ้งผู้ดูแลระบบเว็บไซต์"
         elif status >= 400:
-            reasons.append(f"หน้าเว็บไม่พร้อมใช้งาน (รหัส {status})")
+            tag = f"เปิดไม่ได้ (รหัส {status})"
+            reason = "หน้าเว็บไม่สามารถเปิดใช้งานได้ตามปกติในขณะนี้"
     elif status == "ERROR":
         if "ssl" in err_lower or "certificate" in err_lower:
-            reasons.append("ใบรับรองความปลอดภัย (HTTPS) มีปัญหา")
+            tag = "ความปลอดภัยมีปัญหา"
+            reason = "ใบรับรองความปลอดภัย (HTTPS) ของหน้าเว็บนี้ไม่สมบูรณ์หรือหมดอายุ"
+            tip = "แจ้งผู้ดูแลระบบต่ออายุหรือตั้งค่าใบรับรองความปลอดภัย (SSL) ของโดเมนนี้"
         elif "nameresolution" in err_lower or "getaddrinfo" in err_lower:
-            reasons.append("ไม่พบที่อยู่เว็บไซต์นี้")
+            tag = "ไม่พบที่อยู่เว็บ"
+            reason = "ระบบหาชื่อเว็บไซต์นี้ไม่พบ ลิงก์อาจพิมพ์ผิดหรือปิดการใช้งานไปแล้ว"
+            tip = "ตรวจสอบความถูกต้องของลิงก์ในเมนู หรือนำเมนูที่เลิกใช้งานแล้วออก"
         elif url.startswith("http://"):
-            reasons.append("ไม่สามารถเชื่อมต่อหน้าเว็บได้ (อาจปิดปรับปรุงหรือใช้ลิงก์แบบเก่า http://)")
+            tag = "เชื่อมต่อไม่ได้ (ลิงก์เก่า)"
+            reason = "ไม่สามารถเชื่อมต่อหน้าเว็บได้ และลิงก์ยังใช้รูปแบบเก่า (http://) ซึ่งอาจปิดพอร์ตหรือปิดระบบไปแล้ว"
+            tip = "ลองเปลี่ยนลิงก์เป็น https:// หรือเช็กว่าหน้าเว็บนี้ยังเปิดใช้งานอยู่หรือไม่"
         else:
-            reasons.append("ไม่สามารถเชื่อมต่อหน้าเว็บได้ (อาจปิดปรับปรุงหรือลิงก์ขัดข้อง)")
+            tag = "เชื่อมต่อไม่ได้"
+            reason = "ไม่สามารถเชื่อมต่อหน้าเว็บได้ในขณะนี้ (อาจปิดปรับปรุงหรือลิงก์ขัดข้อง)"
+            tip = "ลองกดเปิดหน้าเว็บด้วยตัวเอง หากเข้าไม่ได้ให้ตรวจสอบสถานะเซิร์ฟเวอร์หรืออัปเดตลิงก์"
 
     if ssl_days is not None and ssl_days <= 30:
-        reasons.append(f"ใบรับรองความปลอดภัยใกล้หมดอายุ (เหลือ {ssl_days} วัน)")
+        if isinstance(status, int) and 200 <= status < 400:
+            tag = "ใบรับรองใกล้หมดอายุ"
+            reason = f"หน้าเว็บยังเปิดได้ปกติ แต่ใบรับรองความปลอดภัย (HTTPS) เหลือเวลาใช้งานอีก {ssl_days} วัน"
+            tip = "แจ้งฝ่ายไอทีเตรียมต่ออายุใบรับรองความปลอดภัยก่อนครบกำหนด"
+        else:
+            reason += f" (และใบรับรองความปลอดภัยเหลือ {ssl_days} วัน)"
 
-    return " และ ".join(reasons) if reasons else "พบความผิดปกติ กรุณาตรวจสอบหน้าเว็บ"
+    return tag, reason, tip
+
+
+def summarize_speed(avg_sec):
+    if avg_sec is None:
+        return "ไม่สามารถวัดได้", "#64748b", "ไม่มีข้อมูลความเร็ว"
+    if avg_sec < 1.5:
+        return "ตอบสนองเร็วมาก", "#059669", f"เฉลี่ย {avg_sec:.2f} วินาที"
+    if avg_sec < 3.5:
+        return "ตอบสนองปกติ", "#0284c7", f"เฉลี่ย {avg_sec:.2f} วินาที"
+    return "โหลดค่อนข้างช้า", "#d97706", f"เฉลี่ย {avg_sec:.2f} วินาที"
 
 
 def build_email_html(
@@ -195,88 +229,138 @@ def build_email_html(
     ok_count: int,
     issue_items: list,
     min_ssl_days,
+    avg_sec,
 ):
     issue_count = len(issue_items)
     all_good = issue_count == 0
+    health_pct = round((ok_count / total) * 100, 1) if total > 0 else 0.0
+    bar_width = int(round(health_pct))
+    if health_pct > 0 and bar_width < 4:
+        bar_width = 4
 
-    header_bg = "#0f766e" if all_good else "#b45309"
-    badge_bg = "#dcfce7" if all_good else "#fef3c7"
-    badge_color = "#166534" if all_good else "#92400e"
-    badge_text = (
-        "ทุกเมนูใช้งานได้ปกติ"
-        if all_good
-        else f"พบ {issue_count} รายการที่ต้องตรวจสอบ"
-    )
+    if all_good:
+        hero_bg_fallback = "#0f172a"
+        hero_bg_gradient = "linear-gradient(135deg, #0f172a 0%, #0f4c5c 55%, #115e59 100%)"
+        pill_bg = "rgba(16, 185, 129, 0.22)"
+        pill_border = "rgba(52, 211, 153, 0.45)"
+        pill_dot = "#34d399"
+        pill_text = "สถานะปกติทั้งหมด"
+        bar_fill = "#34d399"
+        pct_color = "#6ee7b7"
+    else:
+        hero_bg_fallback = "#1e1b2e"
+        hero_bg_gradient = "linear-gradient(135deg, #0f172a 0%, #4c1d24 60%, #7f1d1d 100%)"
+        pill_bg = "rgba(244, 63, 94, 0.24)"
+        pill_border = "rgba(251, 113, 133, 0.5)"
+        pill_dot = "#fb7185"
+        pill_text = f"ต้องตรวจสอบ {issue_count} จุด"
+        bar_fill = "#fbbf24" if health_pct >= 80 else "#fb7185"
+        pct_color = "#fde68a" if health_pct >= 80 else "#fda4af"
+
+    speed_label, speed_dot, speed_sub = summarize_speed(avg_sec)
+
+    if min_ssl_days is None:
+        ssl_label = "ไม่มีข้อมูล HTTPS"
+        ssl_dot = "#64748b"
+        ssl_sub = "ไม่พบลิงก์ HTTPS"
+    elif min_ssl_days <= 30:
+        ssl_label = "ใกล้หมดอายุ"
+        ssl_dot = "#d97706"
+        ssl_sub = f"เหลือ {min_ssl_days} วัน • ควรต่ออายุ"
+    else:
+        ssl_label = "ปลอดภัยปกติ"
+        ssl_dot = "#059669"
+        ssl_sub = f"ใช้งานได้อีก {min_ssl_days} วัน"
 
     if issue_items:
         cards = []
         for idx, item in enumerate(issue_items, start=1):
+            safe_tag = html.escape(item["tag"])
             safe_name = html.escape(item["name"])
             safe_reason = html.escape(item["reason"])
+            safe_tip = html.escape(item["tip"])
             safe_url = html.escape(item["url"], quote=True)
             cards.append(
                 f"""
-                <div style="background:#fff7f7; border:1px solid #fecaca; border-left:4px solid #dc2626; border-radius:8px; padding:14px 16px; margin-bottom:12px;">
-                  <div style="font-size:15px; font-weight:700; color:#1f2937; margin-bottom:6px;">
-                    {idx}. {safe_name}
-                  </div>
-                  <div style="font-size:14px; color:#b91c1c; margin-bottom:10px; line-height:1.5;">
-                    สาเหตุ: {safe_reason}
-                  </div>
-                  <a href="{safe_url}" target="_blank" style="display:inline-block; background:#dc2626; color:#ffffff; text-decoration:none; font-size:13px; font-weight:600; padding:7px 14px; border-radius:6px;">
-                    เปิดตรวจหน้าเว็บ &#8599;
-                  </a>
-                </div>
+                <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background:#ffffff; border:1px solid #e2e8f0; border-left:4px solid #e11d48; border-radius:14px; margin-bottom:14px;">
+                  <tr>
+                    <td style="padding:16px 18px;">
+                      <div style="margin-bottom:8px;">
+                        <span style="display:inline-block; background:#ffe4e6; color:#be123c; font-size:11px; font-weight:700; padding:3px 10px; border-radius:999px; letter-spacing:0.2px;">
+                          &#9679; {safe_tag}
+                        </span>
+                      </div>
+                      <div style="font-size:16px; font-weight:700; color:#0f172a; line-height:1.4; margin-bottom:6px;">
+                        {idx}. {safe_name}
+                      </div>
+                      <div style="font-size:14px; color:#475569; line-height:1.55; margin-bottom:12px;">
+                        {safe_reason}
+                      </div>
+                      <div style="background:#f8fafc; border:1px solid #e2e8f0; border-radius:10px; padding:10px 12px; font-size:13px; color:#334155; line-height:1.5; margin-bottom:14px;">
+                        <strong style="color:#0f172a;">คำแนะนำ:</strong> {safe_tip}
+                      </div>
+                      <a href="{safe_url}" target="_blank" style="display:inline-block; background:#0f172a; color:#ffffff; text-decoration:none; font-size:13px; font-weight:600; padding:9px 16px; border-radius:9px;">
+                        เปิดตรวจหน้าเว็บ &#8594;
+                      </a>
+                    </td>
+                  </tr>
+                </table>
                 """
             )
         issue_section_html = f"""
-            <div style="margin-top:22px;">
-              <div style="font-size:16px; font-weight:700; color:#991b1b; margin-bottom:12px;">
-                รายการที่ต้องตรวจสอบ ({issue_count} รายการ)
-              </div>
+            <div style="margin-top:24px;">
+              <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="margin-bottom:12px;">
+                <tr>
+                  <td style="font-size:15px; font-weight:700; color:#0f172a;">
+                    รายการที่ควรตรวจสอบ
+                  </td>
+                  <td align="right">
+                    <span style="display:inline-block; background:#fef2f2; color:#b91c1c; border:1px solid #fecaca; font-size:12px; font-weight:700; padding:3px 10px; border-radius:999px;">
+                      {issue_count} รายการ
+                    </span>
+                  </td>
+                </tr>
+              </table>
               {''.join(cards)}
             </div>
         """
     else:
         issue_section_html = """
-            <div style="margin-top:22px; background:#ecfdf5; border:1px solid #a7f3d0; border-radius:10px; padding:18px; text-align:center;">
-              <div style="font-size:16px; font-weight:700; color:#065f46; margin-bottom:4px;">
-                ทุกรายการเปิดใช้งานได้ตามปกติ
-              </div>
-              <div style="font-size:14px; color:#047857;">
-                ไม่พบลิงก์เสียหรือปัญหาการเชื่อมต่อในเมนูนี้ครับ
-              </div>
-            </div>
+            <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="margin-top:22px; background:#ecfdf5; border:1px solid #a7f3d0; border-radius:16px;">
+              <tr>
+                <td align="center" style="padding:26px 20px;">
+                  <div style="width:46px; height:46px; line-height:46px; border-radius:999px; background:#10b981; color:#ffffff; font-size:22px; font-weight:700; text-align:center; margin:0 auto 12px auto;">
+                    &#10003;
+                  </div>
+                  <div style="font-size:17px; font-weight:700; color:#065f46; margin-bottom:6px;">
+                    เว็บไซต์ทุกหน้าพร้อมใช้งาน 100%
+                  </div>
+                  <div style="font-size:14px; color:#047857; line-height:1.5;">
+                    ไม่พบลิงก์เสีย หน้าเว็บขัดข้อง หรือใบรับรองความปลอดภัยใกล้หมดอายุครับ
+                  </div>
+                </td>
+              </tr>
+            </table>
         """
 
     if ok_count > 0 and issue_count > 0:
         normal_note_html = f"""
-            <div style="margin-top:14px; background:#f0fdf4; border:1px solid #bbf7d0; border-radius:8px; padding:12px 14px; font-size:14px; color:#166534;">
-              &#10004; เมนูอื่นอีก <strong>{ok_count} รายการ</strong> เปิดใช้งานได้ตามปกติทั้งหมด
-            </div>
+            <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="margin-top:6px; background:#f0fdf4; border:1px solid #bbf7d0; border-radius:12px;">
+              <tr>
+                <td style="padding:13px 16px; font-size:14px; color:#166534;">
+                  <span style="display:inline-block; width:20px; height:20px; line-height:20px; text-align:center; border-radius:999px; background:#16a34a; color:#ffffff; font-size:12px; font-weight:700; margin-right:8px; vertical-align:middle;">&#10003;</span>
+                  <span style="vertical-align:middle;">เมนูอื่นอีก <strong>{ok_count} รายการ</strong> เปิดใช้งานได้ตามปกติทั้งหมด</span>
+                </td>
+              </tr>
+            </table>
         """
     else:
         normal_note_html = ""
 
-    if min_ssl_days is not None:
-        if min_ssl_days <= 30:
-            ssl_box_html = f"""
-                <div style="margin-top:12px; background:#fffbeb; border:1px solid #fde68a; border-radius:8px; padding:12px 14px; font-size:13px; color:#92400e;">
-                  &#9888; ความปลอดภัยเว็บไซต์ (HTTPS): ใกล้หมดอายุ (เหลือ {min_ssl_days} วัน) ควรแจ้งต่ออายุใบรับรอง
-                </div>
-            """
-        else:
-            ssl_box_html = f"""
-                <div style="margin-top:12px; background:#f8fafc; border:1px solid #e2e8f0; border-radius:8px; padding:12px 14px; font-size:13px; color:#475569;">
-                  &#128274; ความปลอดภัยเว็บไซต์ (HTTPS): <strong>ปกติ</strong> (ใช้งานได้อีก {min_ssl_days} วัน)
-                </div>
-            """
-    else:
-        ssl_box_html = ""
-
-    issue_num_color = "#dc2626" if issue_count > 0 else "#64748b"
-    issue_box_bg = "#fef2f2" if issue_count > 0 else "#f8fafc"
-    issue_box_border = "#fecaca" if issue_count > 0 else "#e2e8f0"
+    issue_num_color = "#e11d48" if issue_count > 0 else "#64748b"
+    issue_card_bg = "#fff1f2" if issue_count > 0 else "#f8fafc"
+    issue_card_border = "#fecdd3" if issue_count > 0 else "#e2e8f0"
+    safe_base_url = html.escape(BASE_URL, quote=True)
 
     return f"""<!DOCTYPE html>
 <html lang="th">
@@ -284,70 +368,162 @@ def build_email_html(
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
 </head>
-<body style="margin:0; padding:0; background-color:#f1f5f9; font-family:'Sarabun','Segoe UI',Tahoma,Arial,sans-serif; color:#1e293b;">
-  <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background-color:#f1f5f9; padding:24px 12px;">
+<body style="margin:0; padding:0; background-color:#eef2f6; font-family:'Sarabun','Segoe UI',Tahoma,Arial,sans-serif; color:#0f172a;">
+  <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background-color:#eef2f6; padding:24px 12px;">
     <tr>
       <td align="center">
-        <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width:600px; background:#ffffff; border-radius:14px; overflow:hidden; border:1px solid #e2e8f0;">
-          <!-- Header -->
+        <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width:620px; background:#ffffff; border-radius:20px; overflow:hidden; border:1px solid #dbe2ea;">
+          
+          <!-- HERO HEADER -->
           <tr>
-            <td style="background:{header_bg}; padding:22px 24px; color:#ffffff;">
-              <div style="font-size:13px; opacity:0.9; margin-bottom:4px;">
-                ระบบตรวจสอบเว็บไซต์อัตโนมัติ &bull; กองแผนงาน กรมอนามัย
+            <td style="background-color:{hero_bg_fallback}; background-image:{hero_bg_gradient}; padding:26px 26px 24px 26px; color:#ffffff;">
+              <table role="presentation" width="100%" cellspacing="0" cellpadding="0">
+                <tr>
+                  <td style="font-size:11px; font-weight:700; letter-spacing:1.2px; color:#cbd5e1; text-transform:uppercase;">
+                    ANAMAI PLANNING &bull; WEB MONITOR
+                  </td>
+                  <td align="right">
+                    <span style="display:inline-block; background:{pill_bg}; border:1px solid {pill_border}; color:#ffffff; font-size:12px; font-weight:700; padding:4px 12px; border-radius:999px;">
+                      <span style="color:{pill_dot};">&#9679;</span>&nbsp;{pill_text}
+                    </span>
+                  </td>
+                </tr>
+              </table>
+
+              <div style="font-size:23px; font-weight:700; line-height:1.3; margin-top:14px; color:#ffffff;">
+                รายงานสุขภาพเว็บไซต์
               </div>
-              <div style="font-size:20px; font-weight:700; line-height:1.35;">
-                รายงานเมนู "{html.escape(TARGET_MENU_NAME)}"
+              <div style="font-size:14px; color:#e2e8f0; margin-top:6px; line-height:1.5;">
+                เมนู &ldquo;{html.escape(TARGET_MENU_NAME)}&rdquo; &bull; {html.escape(date_th)} เวลา {html.escape(time_th)}
               </div>
-              <div style="margin-top:10px; font-size:13px; opacity:0.95;">
-                ประจำวันที่ {html.escape(date_th)} เวลา {html.escape(time_th)}
-              </div>
-              <div style="margin-top:12px;">
-                <span style="display:inline-block; background:{badge_bg}; color:{badge_color}; font-size:13px; font-weight:700; padding:5px 12px; border-radius:999px;">
-                  {badge_text}
-                </span>
-              </div>
+
+              <!-- HEALTH SCORE GLASS WIDGET -->
+              <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="margin-top:18px; background:rgba(255,255,255,0.09); border:1px solid rgba(255,255,255,0.16); border-radius:14px;">
+                <tr>
+                  <td style="padding:14px 16px;">
+                    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="margin-bottom:10px;">
+                      <tr>
+                        <td style="font-size:13px; color:#e2e8f0; font-weight:600;">
+                          ความพร้อมใช้งานรวม
+                        </td>
+                        <td align="right" style="font-size:20px; font-weight:700; color:{pct_color};">
+                          {health_pct}%
+                        </td>
+                      </tr>
+                    </table>
+                    <!-- Progress Track -->
+                    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background:rgba(255,255,255,0.18); border-radius:999px; overflow:hidden;">
+                      <tr>
+                        <td width="{bar_width}%" style="background:{bar_fill}; height:8px; line-height:8px; font-size:1px; border-radius:999px;">&nbsp;</td>
+                        <td width="{100 - bar_width}%" style="height:8px; line-height:8px; font-size:1px;">&nbsp;</td>
+                      </tr>
+                    </table>
+                  </td>
+                </tr>
+              </table>
             </td>
           </tr>
 
-          <!-- Body -->
+          <!-- MAIN CONTENT -->
           <tr>
-            <td style="padding:22px 24px;">
-              <!-- Summary KPI Cards -->
+            <td style="padding:24px 26px 26px 26px;">
+
+              <!-- BENTO KPI CARDS -->
               <table role="presentation" width="100%" cellspacing="0" cellpadding="0">
                 <tr>
                   <td width="33.33%" style="padding-right:6px;">
-                    <div style="background:#f8fafc; border:1px solid #e2e8f0; border-radius:10px; padding:14px 8px; text-align:center;">
-                      <div style="font-size:12px; color:#64748b; margin-bottom:4px;">ตรวจสอบทั้งหมด</div>
-                      <div style="font-size:24px; font-weight:700; color:#0f172a;">{total}</div>
-                    </div>
+                    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background:#f8fafc; border:1px solid #e2e8f0; border-radius:14px;">
+                      <tr>
+                        <td align="center" style="padding:15px 8px;">
+                          <div style="font-size:12px; font-weight:600; color:#64748b; margin-bottom:4px;">ตรวจทั้งหมด</div>
+                          <div style="font-size:26px; font-weight:700; color:#0f172a; line-height:1.1;">{total}</div>
+                          <div style="font-size:11px; color:#94a3b8; margin-top:4px;">รายการ</div>
+                        </td>
+                      </tr>
+                    </table>
                   </td>
                   <td width="33.33%" style="padding:0 3px;">
-                    <div style="background:#f0fdf4; border:1px solid #bbf7d0; border-radius:10px; padding:14px 8px; text-align:center;">
-                      <div style="font-size:12px; color:#15803d; margin-bottom:4px;">ใช้งานได้ปกติ</div>
-                      <div style="font-size:24px; font-weight:700; color:#15803d;">{ok_count}</div>
-                    </div>
+                    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background:#f0fdf4; border:1px solid #bbf7d0; border-radius:14px;">
+                      <tr>
+                        <td align="center" style="padding:15px 8px;">
+                          <div style="font-size:12px; font-weight:600; color:#15803d; margin-bottom:4px;">ใช้งานได้ปกติ</div>
+                          <div style="font-size:26px; font-weight:700; color:#15803d; line-height:1.1;">{ok_count}</div>
+                          <div style="font-size:11px; color:#4ade80; margin-top:4px;">พร้อมใช้งาน</div>
+                        </td>
+                      </tr>
+                    </table>
                   </td>
                   <td width="33.33%" style="padding-left:6px;">
-                    <div style="background:{issue_box_bg}; border:1px solid {issue_box_border}; border-radius:10px; padding:14px 8px; text-align:center;">
-                      <div style="font-size:12px; color:{issue_num_color}; margin-bottom:4px;">ต้องตรวจสอบ</div>
-                      <div style="font-size:24px; font-weight:700; color:{issue_num_color};">{issue_count}</div>
-                    </div>
+                    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background:{issue_card_bg}; border:1px solid {issue_card_border}; border-radius:14px;">
+                      <tr>
+                        <td align="center" style="padding:15px 8px;">
+                          <div style="font-size:12px; font-weight:600; color:{issue_num_color}; margin-bottom:4px;">ต้องตรวจสอบ</div>
+                          <div style="font-size:26px; font-weight:700; color:{issue_num_color}; line-height:1.1;">{issue_count}</div>
+                          <div style="font-size:11px; color:{issue_num_color}; opacity:0.8; margin-top:4px;">{"ควรเช็กด่วน" if issue_count > 0 else "ไม่มีปัญหา"}</div>
+                        </td>
+                      </tr>
+                    </table>
+                  </td>
+                </tr>
+              </table>
+
+              <!-- TELEMETRY STRIP (SPEED + HTTPS) -->
+              <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="margin-top:12px;">
+                <tr>
+                  <td width="50%" style="padding-right:6px;">
+                    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background:#f8fafc; border:1px solid #e2e8f0; border-radius:14px;">
+                      <tr>
+                        <td style="padding:13px 14px;">
+                          <div style="font-size:11px; font-weight:700; color:#64748b; letter-spacing:0.3px; margin-bottom:4px;">
+                            ความเร็วการเปิดเว็บ
+                          </div>
+                          <div style="font-size:14px; font-weight:700; color:#0f172a;">
+                            <span style="color:{speed_dot};">&#9679;</span>&nbsp;{html.escape(speed_label)}
+                          </div>
+                          <div style="font-size:12px; color:#64748b; margin-top:2px;">
+                            {html.escape(speed_sub)}
+                          </div>
+                        </td>
+                      </tr>
+                    </table>
+                  </td>
+                  <td width="50%" style="padding-left:6px;">
+                    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background:#f8fafc; border:1px solid #e2e8f0; border-radius:14px;">
+                      <tr>
+                        <td style="padding:13px 14px;">
+                          <div style="font-size:11px; font-weight:700; color:#64748b; letter-spacing:0.3px; margin-bottom:4px;">
+                            ความปลอดภัย (HTTPS)
+                          </div>
+                          <div style="font-size:14px; font-weight:700; color:#0f172a;">
+                            <span style="color:{ssl_dot};">&#9679;</span>&nbsp;{html.escape(ssl_label)}
+                          </div>
+                          <div style="font-size:12px; color:#64748b; margin-top:2px;">
+                            {html.escape(ssl_sub)}
+                          </div>
+                        </td>
+                      </tr>
+                    </table>
                   </td>
                 </tr>
               </table>
 
               {issue_section_html}
               {normal_note_html}
-              {ssl_box_html}
             </td>
           </tr>
 
-          <!-- Footer -->
+          <!-- FOOTER -->
           <tr>
-            <td style="background:#f8fafc; border-top:1px solid #e2e8f0; padding:14px 24px; font-size:12px; color:#64748b; text-align:center; line-height:1.6;">
-              อีเมลนี้ส่งโดยอัตโนมัติ ตรวจสอบเฉพาะหน้าเว็บในความดูแลของฝ่าย (planning.anamai.moph.go.th)
+            <td style="background:#f8fafc; border-top:1px solid #e2e8f0; padding:18px 26px; text-align:center;">
+              <a href="{safe_base_url}" target="_blank" style="display:inline-block; background:#ffffff; border:1px solid #cbd5e1; color:#334155; text-decoration:none; font-size:12px; font-weight:600; padding:7px 14px; border-radius:8px; margin-bottom:10px;">
+                เปิดหน้าหลักเว็บไซต์กองแผนงาน &#8599;
+              </a>
+              <div style="font-size:12px; color:#94a3b8; line-height:1.6;">
+                ส่งรายงานอัตโนมัติทุกเช้า &bull; ตรวจสอบเฉพาะเว็บไซต์ในความดูแลของฝ่าย (planning.anamai.moph.go.th)
+              </div>
             </td>
           </tr>
+
         </table>
       </td>
     </tr>
@@ -363,24 +539,29 @@ def build_email_plain(
     ok_count: int,
     issue_items: list,
     min_ssl_days,
+    avg_sec,
 ):
+    health_pct = round((ok_count / total) * 100, 1) if total > 0 else 0.0
+    speed_label, _, speed_sub = summarize_speed(avg_sec)
     lines = [
-        f"รายงานตรวจสอบเว็บไซต์เมนู '{TARGET_MENU_NAME}'",
+        f"รายงานสุขภาพเว็บไซต์ เมนู '{TARGET_MENU_NAME}'",
         f"ประจำวันที่ {date_th} เวลา {time_th}",
-        f"ตรวจสอบทั้งหมด: {total} รายการ | ปกติ: {ok_count} | ต้องตรวจสอบ: {len(issue_items)}",
+        f"ความพร้อมใช้งานรวม: {health_pct}% (ปกติ {ok_count}/{total} | ต้องตรวจสอบ {len(issue_items)})",
+        f"ความเร็วเฉลี่ย: {speed_label} ({speed_sub})",
         "",
     ]
     if issue_items:
-        lines.append("รายการที่ต้องตรวจสอบ:")
+        lines.append("รายการที่ควรตรวจสอบ:")
         for idx, item in enumerate(issue_items, start=1):
-            lines.append(f"{idx}. {item['name']}")
+            lines.append(f"{idx}. [{item['tag']}] {item['name']}")
             lines.append(f"   สาเหตุ: {item['reason']}")
+            lines.append(f"   คำแนะนำ: {item['tip']}")
             lines.append(f"   ลิงก์: {item['url']}")
         lines.append("")
         if ok_count > 0:
             lines.append(f"เมนูอื่นอีก {ok_count} รายการ เปิดใช้งานได้ตามปกติทั้งหมด")
     else:
-        lines.append("ทุกรายการเปิดใช้งานได้ตามปกติ ไม่พบลิงก์เสีย")
+        lines.append("เว็บไซต์ทุกหน้าพร้อมใช้งาน 100% ไม่พบลิงก์เสีย")
 
     if min_ssl_days is not None:
         lines.append(f"ความปลอดภัยเว็บไซต์ (HTTPS): ใช้งานได้อีก {min_ssl_days} วัน")
@@ -449,8 +630,12 @@ def main():
 
     ok_count = 0
     issue_items = []
+    valid_secs = []
 
     for item, (status, sec, err) in zip(targets, results):
+        if isinstance(sec, (int, float)):
+            valid_secs.append(sec)
+
         domain = item["domain"] if item["url"].startswith("https://") else ""
         ssl_days = ssl_cache.get(domain)
 
@@ -460,32 +645,36 @@ def main():
         if is_ok and not ssl_warning:
             ok_count += 1
         else:
+            tag, reason, tip = translate_issue_detail(status, err, ssl_days, item["url"])
             issue_items.append(
                 {
                     "name": item["name"],
                     "url": item["url"],
-                    "reason": translate_issue_reason(status, err, ssl_days, item["url"]),
+                    "tag": tag,
+                    "reason": reason,
+                    "tip": tip,
                 }
             )
 
     valid_ssl_days = [days for days in ssl_cache.values() if days is not None]
     min_ssl_days = min(valid_ssl_days) if valid_ssl_days else None
+    avg_sec = (sum(valid_secs) / len(valid_secs)) if valid_secs else None
 
     issue_count = len(issue_items)
     if issue_count == 0:
-        subject = f"[ปกติ] รายงานตรวจเว็บเมนู{TARGET_MENU_NAME} ({date_th})"
+        subject = f"[ปกติ 100%] รายงานสุขภาพเว็บเมนู{TARGET_MENU_NAME} ({date_th})"
     else:
-        subject = f"[พบ {issue_count} จุดต้องเช็ก] รายงานตรวจเว็บเมนู{TARGET_MENU_NAME} ({date_th})"
+        subject = f"[พบ {issue_count} จุดต้องเช็ก] รายงานสุขภาพเว็บเมนู{TARGET_MENU_NAME} ({date_th})"
 
     plain_body = build_email_plain(
-        date_th, time_th, total, ok_count, issue_items, min_ssl_days
+        date_th, time_th, total, ok_count, issue_items, min_ssl_days, avg_sec
     )
     html_body = build_email_html(
-        date_th, time_th, total, ok_count, issue_items, min_ssl_days
+        date_th, time_th, total, ok_count, issue_items, min_ssl_days, avg_sec
     )
 
     send_morning_email(subject, plain_body, html_body)
-    print(f"เสร็จสมบูรณ์! ตรวจครบ {total} รายการ และส่งรายงานแบบใหม่แล้ว", flush=True)
+    print(f"เสร็จสมบูรณ์! ตรวจครบ {total} รายการ และส่งรายงานแบบ Dashboard แล้ว", flush=True)
 
 
 if __name__ == "__main__":
