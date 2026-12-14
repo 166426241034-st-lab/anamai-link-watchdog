@@ -42,7 +42,7 @@ TARGET_MENU_NAME = "ดาวน์โหลดเอกสาร"
 REQUIRED_DOMAIN_KEYWORD = "planning"
 ORG_FULL_NAME = "กองแผนงาน กรมอนามัย กระทรวงสาธารณสุข"
 
-# Direct Link โลโก้กองแผนงาน (ใช้เป็นแหล่งสำรองหากยังไม่ได้อัปโหลดไฟล์ logo.png / logo.jpg ลงใน Repo)
+# Direct Link โลโก้กองแผนงาน (สคริปต์จะตรวจสอบและดึงมาฝากถาวรบน GitHub ให้อัตโนมัติ)
 CUSTOM_LOGO_URL = "https://i.postimg.cc/Njp510Cj/Gemini-Generated-Image-eu6fm9eu6fm9eu6f.jpg"
 
 # ขนาดโลโก้ในหัวรายงาน (พิกเซล)
@@ -52,10 +52,20 @@ LOGO_SIZE_PX = 84
 ENABLE_ANIMATED_HUD_GIF = True
 
 # อัปโหลด .gif และโลโก้ขึ้น Branch แยกของ GitHub เพื่อซ่อนป้ายไฟล์แนบ (noname) หน้ากล่องจดหมาย Gmail 100%
-HOST_ASSETS_ON_GITHUB_BRANCH = True
+HOST_GIFS_ON_GITHUB_BRANCH = True
 GITHUB_ASSETS_BRANCH = "hud-assets"
 
-# ไฟล์โลโก้ใน Repo (สคริปต์จะตรวจสอบรายการเหล่านี้ก่อนเป็นอันดับแรก)
+# ลิงก์สำรองกรณีเว้นว่างหรือลิงก์หลักหมดอายุ
+PUBLIC_LOGO_CANDIDATE_URLS = (
+    "https://raw.githubusercontent.com/Chanya2011/anamai-link-watchdog/main/assets/logo.png",
+    "https://raw.githubusercontent.com/Chanya2011/anamai-link-watchdog/main/assets/logo.jpg",
+    "https://raw.githubusercontent.com/Chanya2011/anamai-link-watchdog/main/logo.png",
+    "https://raw.githubusercontent.com/Chanya2011/anamai-link-watchdog/main/logo.jpg",
+    "https://raw.githubusercontent.com/Chanya2011/planning-watchdog/main/logo.png",
+    "https://raw.githubusercontent.com/Chanya2011/planning-watchdog/main/logo.jpg",
+)
+
+# ไฟล์สำรองใน Repo (เพียงอัปโหลดไฟล์ชื่อ logo.png หรือ assets/logo.jpg ใส่ Repo จะใช้ภาพนั้นทันที)
 LOCAL_LOGO_CANDIDATE_PATHS = (
     "assets/logo.png",
     "assets/logo.jpg",
@@ -227,6 +237,8 @@ def fix_thai_typos(text: str):
 
 
 def detect_image_subtype(data: bytes):
+    if not data:
+        return None
     if data.startswith(b"\x89PNG\r\n\x1a\n"):
         return "png"
     if data.startswith(b"\xff\xd8\xff"):
@@ -238,95 +250,153 @@ def detect_image_subtype(data: bytes):
     return None
 
 
-def _resample_lanczos():
-    return getattr(getattr(Image, "Resampling", None), "LANCZOS", Image.LANCZOS)
+def _normalize_logo_bytes(data: bytes):
+    """แปลงไฟล์ภาพ (เช่น WEBP/JFIF) ให้เป็น PNG/JPEG มาตรฐานที่ทุกอีเมลแสดงผลได้"""
+    subtype = detect_image_subtype(data)
+    if subtype in ("png", "jpeg", "gif"):
+        ext = "jpg" if subtype == "jpeg" else subtype
+        return data, subtype, ext
+    if HAS_PIL:
+        try:
+            with Image.open(io.BytesIO(data)) as im:
+                out = io.BytesIO()
+                im.convert("RGBA").save(out, format="PNG", optimize=True)
+                return out.getvalue(), "png", "png"
+        except Exception:
+            pass
+    return None, None, None
 
 
-def prepare_logo_bytes(data: bytes, subtype: str):
-    """ครอปและย่อรูปโลโก้เป็นสี่เหลี่ยมจัตุรัส 2x Retina เพื่อให้แสดงผลคมชัดไม่ยืดเบี้ยวใน Gmail"""
-    if not (data and HAS_PIL):
-        return data, subtype
+def generate_fallback_emblem_png():
+    """สร้างตราโลโก้สำรองสีเขียวกรมอนามัยกรณีลิงก์ภายนอกหมดอายุและยังไม่ได้อัปโหลดไฟล์โลโก้ใส่ Repo"""
+    if not HAS_PIL:
+        return None
     try:
-        with Image.open(io.BytesIO(data)) as im:
-            has_alpha = im.mode in ("RGBA", "LA") or (
-                im.mode == "P" and "transparency" in im.info
-            )
-            im = im.convert("RGBA") if has_alpha else im.convert("RGB")
-            w, h = im.size
-            side = min(w, h)
-            left = (w - side) // 2
-            top = (h - side) // 2
-            im = im.crop((left, top, left + side, top + side))
-            target_px = LOGO_SIZE_PX * 2
-            im = im.resize((target_px, target_px), resample=_resample_lanczos())
-            buf = io.BytesIO()
-            if has_alpha:
-                im.save(buf, format="PNG", optimize=True)
-                return buf.getvalue(), "png"
-            im.save(buf, format="JPEG", quality=92, optimize=True)
-            return buf.getvalue(), "jpeg"
-    except Exception as e:
-        print(f"ปรับขนาดโลโก้ไม่สำเร็จ (ใช้ไฟล์ต้นฉบับแทน): {e}", flush=True)
-        return data, subtype
+        S = 2
+        W = 220 * S
+        img = Image.new("RGB", (W, W), (255, 255, 255))
+        draw = ImageDraw.Draw(img)
+        cx = cy = W // 2
+
+        draw.ellipse([2 * S, 2 * S, W - 2 * S, W - 2 * S], fill=(0, 118, 74))
+        draw.ellipse(
+            [12 * S, 12 * S, W - 12 * S, W - 12 * S],
+            fill=(0, 143, 90),
+            outline=(234, 179, 8),
+            width=4 * S,
+        )
+        draw.ellipse(
+            [22 * S, 22 * S, W - 22 * S, W - 22 * S],
+            outline=(167, 243, 208),
+            width=int(1.8 * S),
+        )
+
+        # เครื่องหมายสาธารณสุข + กรอบเอกสารตรงกลาง
+        arm_w = 22 * S
+        arm_l = 52 * S
+        y_shift = -14 * S
+        draw.rounded_rectangle(
+            [cx - arm_w // 2, cy + y_shift - arm_l // 2, cx + arm_w // 2, cy + y_shift + arm_l // 2],
+            radius=5 * S,
+            fill=(255, 255, 255),
+        )
+        draw.rounded_rectangle(
+            [cx - arm_l // 2, cy + y_shift - arm_w // 2, cx + arm_l // 2, cy + y_shift + arm_w // 2],
+            radius=5 * S,
+            fill=(255, 255, 255),
+        )
+
+        font_top = _load_hud_font(15 * S, bold=True)
+        font_bot = _load_hud_font(11 * S, bold=True)
+        draw.text((cx, cy + 32 * S), "PLANNING", fill=(255, 255, 255), font=font_top, anchor="mm")
+        draw.text((cx, cy + 50 * S), "MOPH", fill=(253, 224, 71), font=font_bot, anchor="mm")
+
+        out_img = img.resize((220, 220), resample=_resample_lanczos())
+        out = io.BytesIO()
+        out_img.save(out, format="PNG", optimize=True)
+        return out.getvalue()
+    except Exception:
+        return None
 
 
 def resolve_email_logo(session):
-    """ค้นหาไฟล์โลโก้จากใน Repo ก่อน แล้วค่อยดึงจาก Direct Link เพื่อนำไปฝากบน Branch hud-assets"""
+    """ค้นหาโลโก้จากไฟล์ใน Repo หรือ Direct Link แล้วเตรียมอัปโหลดขึ้น GitHub Branch เพื่อให้แสดงผล 100%"""
     repo_root = Path(__file__).resolve().parent.parent
+
+    # 1. ค้นหาไฟล์โลโก้ที่อัปโหลดไว้ใน Repo ก่อน (เผื่อผู้ใช้อัปโหลดไฟล์ใหม่เข้ามาแทน)
+    candidate_files = []
     for root in (repo_root, Path.cwd()):
         for rel_path in LOCAL_LOGO_CANDIDATE_PATHS:
-            candidate = root / rel_path
-            if candidate.is_file():
-                try:
-                    data = candidate.read_bytes()
-                    subtype = detect_image_subtype(data)
-                    if data and subtype:
-                        print(f"พบไฟล์โลโก้ใน Repo: {candidate} ({subtype})", flush=True)
-                        return {
-                            "mode": "bytes",
-                            "url": "cid:planning_logo",
-                            "bytes": data,
-                            "subtype": subtype,
-                        }
-                except Exception as e:
-                    print(f"อ่านไฟล์โลโก้ {candidate} ไม่สำเร็จ: {e}", flush=True)
+            candidate_files.append(root / rel_path)
+        assets_dir = root / "assets"
+        if assets_dir.is_dir():
+            for f in sorted(assets_dir.iterdir()):
+                if f.is_file() and f.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp", ".jfif"):
+                    candidate_files.append(f)
 
-    candidate_urls = []
-    if CUSTOM_LOGO_URL.strip():
-        candidate_urls.append(CUSTOM_LOGO_URL.strip())
-
-    repo_env = (os.environ.get("GITHUB_REPOSITORY") or "").strip()
-    if repo_env:
-        for rel in ("logo.png", "logo.jpg", "logo.jpeg", "assets/logo.png", "assets/logo.jpg"):
-            candidate_urls.append(f"https://raw.githubusercontent.com/{repo_env}/main/{rel}")
-
-    for url in candidate_urls:
+    seen_paths = set()
+    for candidate in candidate_files:
         try:
-            resp = session.get(
-                url,
-                headers={
-                    "User-Agent": HEADERS["User-Agent"],
-                    "Accept": "image/avif,image/webp,image/png,image/jpeg,*/*;q=0.8",
-                    "Referer": "https://postimg.cc/",
-                },
-                timeout=(5, 10),
-                allow_redirects=True,
-            )
-            subtype = detect_image_subtype(resp.content) if resp.status_code == 200 else None
-            if resp.status_code == 200 and len(resp.content) > 100 and subtype:
-                print(f"ดึงไฟล์โลโก้จากลิงก์สำเร็จ: {url} ({subtype})", flush=True)
+            resolved = str(candidate.resolve())
+        except Exception:
+            resolved = str(candidate)
+        if resolved in seen_paths:
+            continue
+        seen_paths.add(resolved)
+        if candidate.is_file():
+            try:
+                raw = candidate.read_bytes()
+                norm_bytes, subtype, ext = _normalize_logo_bytes(raw)
+                if norm_bytes and subtype:
+                    print(f"พบไฟล์โลโก้ใน Repo: {candidate} ({subtype})", flush=True)
+                    return {
+                        "mode": "bytes",
+                        "fallback_url": "",
+                        "bytes": norm_bytes,
+                        "subtype": subtype,
+                        "filename": f"org_logo.{ext}",
+                    }
+            except Exception as e:
+                print(f"อ่านไฟล์โลโก้ {candidate} ไม่สำเร็จ: {e}", flush=True)
+
+    # 2. ทดสอบโหลดภาพจาก CUSTOM_LOGO_URL และลิงก์สำรอง (ตรวจสอบว่าเปิดได้จริงและเป็นรูปภาพจริง)
+    urls_to_try = []
+    if CUSTOM_LOGO_URL.strip():
+        urls_to_try.append(CUSTOM_LOGO_URL.strip())
+    urls_to_try.extend(PUBLIC_LOGO_CANDIDATE_URLS)
+
+    for url in urls_to_try:
+        try:
+            resp = session.get(url, timeout=(6, 12), allow_redirects=True)
+            norm_bytes, subtype, ext = _normalize_logo_bytes(resp.content)
+            if resp.status_code == 200 and norm_bytes and len(norm_bytes) > 100:
+                print(f"ดึงโลโก้จากลิงก์สำเร็จ ({subtype}, {format_size(len(norm_bytes))}): {url}", flush=True)
                 return {
                     "mode": "bytes",
-                    "url": "cid:planning_logo",
-                    "bytes": resp.content,
+                    "fallback_url": url,
+                    "bytes": norm_bytes,
                     "subtype": subtype,
+                    "filename": f"org_logo.{ext}",
                 }
-            print(f"โหลดภาพโลโก้จาก {url} ไม่สำเร็จ (HTTP {resp.status_code})", flush=True)
+            else:
+                print(f"ลิงก์โลโก้ใช้งานไม่ได้ (HTTP {resp.status_code}): {url}", flush=True)
         except Exception as e:
-            print(f"เชื่อมต่อลิงก์โลโก้ {url} ไม่สำเร็จ: {e}", flush=True)
+            print(f"เชื่อมต่อลิงก์โลโก้ไม่สำเร็จ ({url}): {e}", flush=True)
 
-    print("ไม่พบไฟล์โลโก้ใหม่ (จะตรวจหาโลโก้เดิมใน hud-assets หรืออัปโหลดไฟล์ logo.jpg / logo.png ไว้ใน Repo)", flush=True)
-    return {"mode": "none", "url": "", "bytes": None, "subtype": None}
+    # 3. สร้างโลโก้สำรองสีเขียวกรมอนามัยอัตโนมัติ ไม่ให้ขึ้นไอคอนรูปเสีย
+    fallback_png = generate_fallback_emblem_png()
+    if fallback_png:
+        print("ใช้โลโก้สำรองของระบบ (สามารถอัปโหลดไฟล์ logo.png หรือ assets/logo.jpg ใส่ Repo เพื่อใช้ภาพโลโก้จริงได้ทันที)", flush=True)
+        return {
+            "mode": "bytes",
+            "fallback_url": "",
+            "bytes": fallback_png,
+            "subtype": "png",
+            "filename": "org_logo.png",
+        }
+
+    print("ไม่พบไฟล์โลโก้ (จะส่งรายงานโดยไม่แสดงกรอบรูปโลโก้)", flush=True)
+    return {"mode": "none", "fallback_url": "", "bytes": None, "subtype": None, "filename": ""}
 
 
 def create_session():
@@ -1381,6 +1451,10 @@ def _quantize_clean(img, colors: int = 128):
     return img.quantize(colors=colors, method=method, dither=dither)
 
 
+def _resample_lanczos():
+    return getattr(getattr(Image, "Resampling", None), "LANCZOS", Image.LANCZOS)
+
+
 def _load_hud_font(size: int, bold: bool = True):
     if not HAS_PIL:
         return None
@@ -1593,3 +1667,1538 @@ def generate_alert_header_gif(issue_count: int):
 def generate_animated_hud_gif(
     health_pct: float,
     all_good: bool,
+    total_ok: int,
+    total_checked: int,
+    pdf_deep_count: int,
+):
+    """สร้างภาพ Animated HUD Gauge ระดับ Retina (วาด 2x แล้วย่อคมกริบ) วงกลมโปร่งชัด + เอฟเฟกต์มุมและขอบ"""
+    if not (HAS_PIL and ENABLE_ANIMATED_HUD_GIF):
+        return None
+
+    try:
+        W, H = 590, 170
+        S = 2
+        OUT_W, OUT_H = int(round(W * 1.28)), int(round(H * 1.28))
+
+        bg_panel = (247, 252, 249)
+        border_panel = (198, 231, 215)
+        white = (255, 255, 255)
+        slate_dark = (15, 23, 42)
+        slate_muted = (92, 108, 128)
+        track_soft = (224, 241, 232)
+
+        if all_good:
+            accent = (0, 143, 90)
+            accent_hi = (52, 211, 153)
+            accent_bright = (167, 243, 208)
+            ring_bg = (234, 252, 244)
+            inactive_seg = (226, 241, 233)
+            chip_bg = (230, 247, 239)
+            chip_border = (110, 231, 183)
+            chip_fg = (0, 107, 66)
+            status_label = "NORMAL 100%"
+            attention_pulse = False
+        elif health_pct >= 80:
+            accent = (0, 148, 96)
+            accent_hi = (52, 211, 153)
+            accent_bright = (167, 243, 208)
+            ring_bg = (236, 253, 245)
+            inactive_seg = (253, 208, 214)
+            chip_bg = (255, 251, 235)
+            chip_border = (245, 158, 11)
+            chip_fg = (180, 83, 9)
+            status_label = "CHECK REQUIRED"
+            attention_pulse = True
+        else:
+            accent = (225, 29, 72)
+            accent_hi = (251, 113, 133)
+            accent_bright = (254, 205, 211)
+            ring_bg = (255, 241, 242)
+            inactive_seg = (255, 224, 229)
+            chip_bg = (254, 242, 242)
+            chip_border = (244, 63, 94)
+            chip_fg = (190, 18, 60)
+            status_label = "ACTION NEEDED"
+            attention_pulse = True
+
+        total_segments = 24
+        target_segments = int(round((health_pct / 100.0) * total_segments))
+        if health_pct > 0 and target_segments < 1:
+            target_segments = 1
+        if all_good:
+            target_segments = total_segments
+        elif target_segments >= total_segments:
+            target_segments = total_segments - 1
+
+        font_pct = _load_hud_font(22 * S, bold=True)
+        font_health = _load_hud_font(9 * S, bold=True)
+        font_title = _load_hud_font(12 * S, bold=True)
+        font_sub = _load_hud_font(10 * S, bold=True)
+        font_chip = _load_hud_font(10 * S, bold=True)
+
+        frames = []
+        durations = []
+        build_steps = 11
+        idle_steps = 9
+        total_frames = build_steps + idle_steps
+
+        cx, cy = 88 * S, 85 * S
+
+        for f_idx in range(total_frames):
+            img = Image.new("RGB", (W * S, H * S), white)
+            draw = ImageDraw.Draw(img)
+
+            draw.rounded_rectangle(
+                [2 * S, 2 * S, (W - 2) * S, (H - 2) * S],
+                radius=18 * S,
+                fill=bg_panel,
+                outline=border_panel,
+                width=int(1.6 * S),
+            )
+
+            edge_prog = f_idx / float(total_frames - 1)
+            top_beam_x = int((26 + (W - 140) * edge_prog) * S)
+            bot_beam_x = int((W - 114 - (W - 140) * edge_prog) * S)
+            draw.rounded_rectangle(
+                [top_beam_x, 2 * S, top_beam_x + 88 * S, 4 * S],
+                radius=1 * S,
+                fill=accent_hi,
+            )
+            draw.rounded_rectangle(
+                [bot_beam_x, (H - 4) * S, bot_beam_x + 88 * S, (H - 2) * S],
+                radius=1 * S,
+                fill=accent_hi,
+            )
+
+            phase = (f_idx / float(total_frames)) * 2.0 * math.pi
+            corner_colors = []
+            for c_i in range(4):
+                w_val = 0.5 + 0.5 * math.sin(phase - c_i * (math.pi / 2.0))
+                corner_colors.append(_lerp_color(border_panel, accent, 0.35 + 0.65 * w_val))
+            _draw_hud_corner_brackets(
+                draw,
+                10 * S,
+                10 * S,
+                (W - 10) * S,
+                (H - 10) * S,
+                arm=15 * S,
+                width=int(2.4 * S),
+                colors=tuple(corner_colors),
+                dot_r=int(2.2 * S),
+            )
+
+            if f_idx < build_steps:
+                t = (f_idx + 1) / float(build_steps)
+                eased = 1.0 - ((1.0 - t) ** 2.2)
+                cur_pct = round(health_pct * eased, 1)
+                cur_segs = int(round(target_segments * eased))
+            else:
+                cur_pct = health_pct
+                cur_segs = target_segments
+
+            r_outer = 61 * S
+            r_dash = 52 * S
+            r_core = 45 * S
+
+            draw.ellipse(
+                [cx - r_outer, cy - r_outer, cx + r_outer, cy + r_outer],
+                fill=ring_bg,
+                outline=track_soft,
+                width=int(6 * S),
+            )
+
+            sweep_deg = max(4.0, 360.0 * (cur_pct / 100.0))
+            if sweep_deg >= 359.5:
+                draw.ellipse(
+                    [cx - r_outer, cy - r_outer, cx + r_outer, cy + r_outer],
+                    outline=accent,
+                    width=int(6 * S),
+                )
+            else:
+                draw.arc(
+                    [cx - r_outer, cy - r_outer, cx + r_outer, cy + r_outer],
+                    start=-90,
+                    end=-90 + sweep_deg,
+                    fill=accent,
+                    width=int(6 * S),
+                )
+
+            rot_offset = f_idx * 14
+            for deg in range(0, 360, 30):
+                start_a = deg + rot_offset
+                end_a = start_a + 15
+                draw.arc(
+                    [cx - r_dash, cy - r_dash, cx + r_dash, cy + r_dash],
+                    start=start_a,
+                    end=end_a,
+                    fill=accent_hi,
+                    width=int(2.2 * S),
+                )
+
+            if f_idx < build_steps:
+                orb_deg = -90.0 + sweep_deg
+            else:
+                orb_deg = -90.0 + ((f_idx - build_steps) / float(idle_steps)) * 360.0
+            orb_rad = math.radians(orb_deg)
+            orb_r = r_outer - int(3 * S)
+            ox = cx + int(round(math.cos(orb_rad) * orb_r))
+            oy = cy + int(round(math.sin(orb_rad) * orb_r))
+            draw.ellipse([ox - 5 * S, oy - 5 * S, ox + 5 * S, oy + 5 * S], fill=accent_bright)
+            draw.ellipse([ox - 3 * S, oy - 3 * S, ox + 3 * S, oy + 3 * S], fill=accent)
+
+            draw.ellipse(
+                [cx - r_core, cy - r_core, cx + r_core, cy + r_core],
+                fill=white,
+                outline=border_panel,
+                width=int(1.2 * S),
+            )
+
+            pct_str = "100%" if (all_good and cur_pct >= 99.95) else f"{cur_pct:.1f}%"
+            draw.text((cx, cy - 8 * S), pct_str, fill=accent, font=font_pct, anchor="mm")
+            draw.line(
+                [(cx - 18 * S, cy + 10 * S), (cx + 18 * S, cy + 10 * S)],
+                fill=border_panel,
+                width=int(1.2 * S),
+            )
+            draw.text((cx, cy + 21 * S), "HEALTH", fill=slate_muted, font=font_health, anchor="mm")
+
+            rx1, rx2 = 168 * S, 562 * S
+            top_y = 35 * S
+
+            lbl_main = "SYSTEM READINESS"
+            draw.text((rx1, top_y), lbl_main, fill=slate_dark, font=font_title, anchor="lm")
+            lbl_box = draw.textbbox((rx1, top_y), lbl_main, font=font_title, anchor="lm")
+            draw.text(
+                (lbl_box[2] + 8 * S, top_y),
+                f"({total_ok}/{total_checked})",
+                fill=accent,
+                font=font_title,
+                anchor="lm",
+            )
+
+            n_slash = 7
+            active_slash = f_idx % n_slash
+            for s_i in range(n_slash):
+                sx = rx2 - (n_slash - 1 - s_i) * 9 * S - 4 * S
+                dist_s = abs(s_i - active_slash)
+                if dist_s == 0:
+                    s_col = accent
+                elif dist_s == 1:
+                    s_col = accent_hi
+                else:
+                    s_col = border_panel
+                draw.text((sx, top_y), "/", fill=s_col, font=font_title, anchor="mm")
+
+            bar_top = 56 * S
+            bar_bot = 98 * S
+            draw.rounded_rectangle(
+                [rx1, bar_top, rx2, bar_bot],
+                radius=10 * S,
+                fill=white,
+                outline=accent_hi if all_good else border_panel,
+                width=int(1.8 * S),
+            )
+
+            mid_bar_y = (bar_top + bar_bot) // 2
+            draw.rectangle([rx1 - 2 * S, mid_bar_y - 7 * S, rx1 + 1 * S, mid_bar_y + 7 * S], fill=accent)
+            draw.rectangle([rx2 - 1 * S, mid_bar_y - 7 * S, rx2 + 2 * S, mid_bar_y + 7 * S], fill=accent)
+
+            inner_x1 = rx1 + 9 * S
+            inner_x2 = rx2 - 9 * S
+            gap = 3.5 * S
+            seg_w = (inner_x2 - inner_x1 - (gap * (total_segments - 1))) / float(total_segments)
+
+            shimmer_pos = ((f_idx - build_steps) * 3.4) if f_idx >= build_steps else -10.0
+
+            for s_idx in range(total_segments):
+                sx1 = int(round(inner_x1 + s_idx * (seg_w + gap)))
+                sx2 = int(round(sx1 + seg_w))
+                if s_idx < cur_segs:
+                    dist_sh = abs(s_idx - shimmer_pos)
+                    if dist_sh <= 1.8:
+                        glow_t = 1.0 - (dist_sh / 1.8)
+                        s_color = _lerp_color(accent, accent_bright, glow_t * 0.85)
+                    else:
+                        s_color = accent
+                else:
+                    s_color = inactive_seg
+
+                draw.rounded_rectangle(
+                    [sx1, bar_top + 8 * S, sx2, bar_bot - 8 * S],
+                    radius=int(2.5 * S),
+                    fill=s_color,
+                )
+
+            bot_y = 128 * S
+            pulse_v = 0.5 + 0.5 * math.sin(phase * 2.0)
+
+            dot_cx = rx1 + 7 * S
+            halo_r = int((5.0 + 4.0 * pulse_v) * S)
+            draw.ellipse(
+                [dot_cx - halo_r, bot_y - halo_r, dot_cx + halo_r, bot_y + halo_r],
+                outline=_lerp_color(accent_hi, bg_panel, pulse_v * 0.7),
+                width=int(1.6 * S),
+            )
+            draw.ellipse(
+                [dot_cx - 4 * S, bot_y - 4 * S, dot_cx + 4 * S, bot_y + 4 * S],
+                fill=accent,
+            )
+
+            sub_info = (
+                f"PDF DEEP SCAN: {pdf_deep_count} FILES"
+                if HAS_PYPDF
+                else "ALL DOCUMENTS VERIFIED"
+            )
+            draw.text((rx1 + 19 * S, bot_y), sub_info, fill=slate_muted, font=font_sub, anchor="lm")
+
+            cb = draw.textbbox((0, 0), status_label, font=font_chip)
+            chip_w = (cb[2] - cb[0]) + 26 * S
+            chip_h = 24 * S
+            chip_x2 = rx2
+            chip_x1 = chip_x2 - chip_w
+            chip_y1 = bot_y - chip_h // 2
+            chip_y2 = bot_y + chip_h // 2
+
+            if attention_pulse:
+                c_outline = _lerp_color(border_panel, chip_border, 0.35 + 0.65 * pulse_v)
+                c_fill = _lerp_color(white, chip_bg, 0.5 + 0.5 * pulse_v)
+                draw.rounded_rectangle(
+                    [chip_x1 - 2 * S, chip_y1 - 2 * S, chip_x2 + 2 * S, chip_y2 + 2 * S],
+                    radius=14 * S,
+                    outline=_lerp_color(bg_panel, chip_border, pulse_v * 0.45),
+                    width=int(1.4 * S),
+                )
+            else:
+                c_outline = chip_border
+                c_fill = chip_bg
+
+            draw.rounded_rectangle(
+                [chip_x1, chip_y1, chip_x2, chip_y2],
+                radius=12 * S,
+                fill=c_fill,
+                outline=c_outline,
+                width=int(1.6 * S),
+            )
+            draw.text(
+                ((chip_x1 + chip_x2) // 2, bot_y),
+                status_label,
+                fill=chip_fg,
+                font=font_chip,
+                anchor="mm",
+            )
+
+            out_img = img.resize((OUT_W, OUT_H), resample=_resample_lanczos())
+            frames.append(_quantize_clean(out_img, colors=128))
+
+            if f_idx == total_frames - 1:
+                durations.append(1600)
+            elif f_idx >= build_steps:
+                durations.append(120)
+            else:
+                durations.append(70)
+
+        out = io.BytesIO()
+        frames[0].save(
+            out,
+            format="GIF",
+            save_all=True,
+            append_images=frames[1:],
+            duration=durations,
+            loop=0,
+            optimize=True,
+        )
+        gif_data = out.getvalue()
+        print(f"สร้างมาตรวัด HUD เคลื่อนไหวระดับ Retina (.gif) สำเร็จ ขนาด {format_size(len(gif_data))}", flush=True)
+        return gif_data
+    except Exception as e:
+        print(f"ไม่สามารถสร้าง HUD GIF ได้ (สลับใช้มาตรวัด HTML แทน): {e}", flush=True)
+        return None
+
+
+def publish_assets_to_github_branch(assets_dict: dict, branch: str = GITHUB_ASSETS_BRANCH):
+    """อัปโหลด .gif และโลโก้ขึ้น Branch แยกของ GitHub เพื่อใช้ลิงก์ https:// แทนการแนบไฟล์ (ซ่อนป้าย noname ใน Gmail 100%)"""
+    if not (HOST_GIFS_ON_GITHUB_BRANCH and assets_dict):
+        return {}
+
+    token = (os.environ.get("GITHUB_TOKEN") or "").strip()
+    repo = (os.environ.get("GITHUB_REPOSITORY") or "").strip()
+    if not token or not repo:
+        print("ไม่พบ GITHUB_TOKEN หรือ GITHUB_REPOSITORY (สลับไปฝังภาพแบบ Inline ในเมลแทน)", flush=True)
+        return {}
+
+    remote_url = f"https://x-access-token:{token}@github.com/{repo}.git"
+
+    def _run_git(args, cwd):
+        return subprocess.run(
+            ["git"] + args,
+            cwd=cwd,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+
+    try:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            work_dir = os.path.join(tmpdir, "assets_repo")
+            clone_res = subprocess.run(
+                [
+                    "git",
+                    "clone",
+                    "--depth",
+                    "1",
+                    "--branch",
+                    branch,
+                    "--single-branch",
+                    remote_url,
+                    work_dir,
+                ],
+                capture_output=True,
+                text=True,
+            )
+
+            if clone_res.returncode != 0:
+                if os.path.exists(work_dir):
+                    shutil.rmtree(work_dir)
+                os.makedirs(work_dir, exist_ok=True)
+                _run_git(["init"], work_dir)
+                _run_git(["checkout", "--orphan", branch], work_dir)
+                _run_git(["remote", "add", "origin", remote_url], work_dir)
+
+            _run_git(["config", "user.name", "Watchdog HUD Bot"], work_dir)
+            _run_git(["config", "user.email", "actions@users.noreply.github.com"], work_dir)
+
+            for filename, payload in assets_dict.items():
+                if payload:
+                    Path(work_dir, filename).write_bytes(payload)
+
+            ts_now = datetime.now(TH_TZ).strftime("%Y-%m-%d %H:%M:%S %z")
+            Path(work_dir, "last_updated.txt").write_text(
+                f"Updated at {ts_now}\n", encoding="utf-8"
+            )
+
+            _run_git(["add", "-A"], work_dir)
+            _run_git(["commit", "-m", f"Update HUD & Logo assets ({ts_now})"], work_dir)
+            _run_git(["push", "origin", f"HEAD:refs/heads/{branch}"], work_dir)
+
+            sha = _run_git(["rev-parse", "HEAD"], work_dir).stdout.strip()
+
+        urls = {
+            filename: f"https://raw.githubusercontent.com/{repo}/{sha}/{filename}"
+            for filename, payload in assets_dict.items()
+            if payload
+        }
+
+        test_key = "hud_gauge.gif" if "hud_gauge.gif" in urls else next(iter(urls))
+        test_url = urls[test_key]
+        public_ok = False
+        last_status = None
+        for delay in (1.0, 2.0, 3.0):
+            time.sleep(delay)
+            try:
+                chk = requests.get(test_url, timeout=(5, 10))
+                last_status = chk.status_code
+                if chk.status_code == 200 and detect_image_subtype(chk.content) is not None:
+                    public_ok = True
+                    break
+            except Exception:
+                continue
+
+        if public_ok:
+            print(
+                f"อัปโหลดภาพขึ้น Branch '{branch}' สำเร็จ ({len(urls)} ไฟล์) — ซ่อนป้ายไฟล์แนบหน้า Gmail 100%",
+                flush=True,
+            )
+            return urls
+
+        print(
+            f"ไม่สามารถเปิดลิงก์ภาพแบบสาธารณะได้ (รหัส {last_status}) — โปรดเช็กว่า Repo ตั้งเป็น Public (สลับไปฝังภาพในเมลแทน)",
+            flush=True,
+        )
+        return {}
+    except subprocess.CalledProcessError as e:
+        err_txt = ((e.stderr or "") + " " + (e.stdout or "")).replace(token, "***").strip()
+        print(
+            f"อัปโหลดภาพขึ้น Branch '{branch}' ไม่สำเร็จ ({err_txt[:180]}) — สลับไปฝังภาพในเมลแทน",
+            flush=True,
+        )
+        return {}
+    except Exception as e:
+        err_txt = str(e).replace(token, "***")
+        print(
+            f"เกิดข้อผิดพลาดระหว่างอัปโหลดภาพ ({err_txt[:180]}) — สลับไปฝังภาพในเมลแทน",
+            flush=True,
+        )
+        return {}
+
+
+def build_hud_gauge_panel(
+    health_pct: float,
+    all_good: bool,
+    deep_badge_text: str,
+    total_ok: int,
+    total_checked: int,
+    hud_gif_src: str = "",
+):
+    """มาตรวัดวงแหวน + หลอดเปอร์เซ็นต์แบบแท่งสเกลแนวตั้ง (รองรับทั้ง Animated GIF และ HTML)"""
+    if hud_gif_src:
+        alt_text = f"ความพร้อมใช้งานรวม {health_pct}% ({total_ok}/{total_checked}) - {deep_badge_text}"
+        safe_src = html.escape(hud_gif_src, quote=True)
+        return f"""
+          <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="margin-top:16px;">
+            <tr>
+              <td align="center">
+                <img src="{safe_src}" alt="{html.escape(alt_text, quote=True)}" width="590"
+                     style="display:block; width:100%; max-width:590px; height:auto; border-radius:18px; border:0;" />
+              </td>
+            </tr>
+          </table>
+        """
+
+    if all_good:
+        accent_color = "#008f5a"
+        ring_mid_color = "#6ee7b7"
+        ring_outer_bg = "#ecfdf5"
+        frame_border = "#86efac"
+        inactive_seg = "#e4f2eb"
+        slash_color = "#34d399"
+        chip_bg = "#e6f7ef"
+        chip_border = "#a7f3d0"
+        chip_fg = "#006b42"
+        status_code = "NORMAL 100%"
+    elif health_pct >= 80:
+        accent_color = "#009963"
+        ring_mid_color = "#6ee7b7"
+        ring_outer_bg = "#ecfdf5"
+        frame_border = "#86efac"
+        inactive_seg = "#fecdd3"
+        slash_color = "#10b981"
+        chip_bg = "#fffbeb"
+        chip_border = "#fde68a"
+        chip_fg = "#b45309"
+        status_code = "CHECK REQUIRED"
+    else:
+        accent_color = "#e11d48"
+        ring_mid_color = "#fda4af"
+        ring_outer_bg = "#fff1f2"
+        frame_border = "#fda4af"
+        inactive_seg = "#ffe4e6"
+        slash_color = "#fb7185"
+        chip_bg = "#fef2f2"
+        chip_border = "#fecaca"
+        chip_fg = "#be123c"
+        status_code = "ACTION NEEDED"
+
+    total_segments = 24
+    active_segments = int(round((health_pct / 100.0) * total_segments))
+    if health_pct > 0 and active_segments < 1:
+        active_segments = 1
+    if all_good:
+        active_segments = total_segments
+    elif active_segments >= total_segments:
+        active_segments = total_segments - 1
+
+    segment_cells = []
+    for i in range(total_segments):
+        is_lit = i < active_segments
+        seg_bg = accent_color if is_lit else inactive_seg
+        pad_right = "2px" if i < total_segments - 1 else "0"
+        segment_cells.append(
+            f'<td style="padding-right:{pad_right};">'
+            f'<div style="height:18px; background-color:{seg_bg}; border-radius:2px; font-size:1px; line-height:18px;">&nbsp;</div>'
+            f"</td>"
+        )
+
+    return f"""
+      <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="margin-top:16px; background:#f7fcf9; border:1px solid #cce9db; border-radius:16px;">
+        <tr>
+          <td style="padding:18px 20px;">
+            <table role="presentation" width="100%" cellspacing="0" cellpadding="0">
+              <tr>
+                <td width="118" valign="middle" align="center" style="padding-right:18px;">
+                  <table role="presentation" cellspacing="0" cellpadding="0" style="width:110px; height:110px; border-radius:50%; border:3px solid {accent_color}; background:{ring_outer_bg};">
+                    <tr>
+                      <td align="center" valign="middle" style="padding:5px;">
+                        <table role="presentation" cellspacing="0" cellpadding="0" style="width:94px; height:94px; border-radius:50%; border:1.5px dashed {ring_mid_color}; background:#ffffff;">
+                          <tr>
+                            <td align="center" valign="middle">
+                              <div style="font-family:Consolas,'Segoe UI',monospace; font-size:20px; font-weight:700; color:{accent_color}; line-height:1.1;">
+                                {health_pct}%
+                              </div>
+                              <div style="font-family:Consolas,'Segoe UI',monospace; font-size:9px; font-weight:700; color:#64748b; letter-spacing:1px; margin-top:3px;">
+                                HEALTH
+                              </div>
+                            </td>
+                          </tr>
+                        </table>
+                      </td>
+                    </tr>
+                  </table>
+                </td>
+                <td valign="middle">
+                  <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="margin-bottom:7px;">
+                    <tr>
+                      <td style="font-size:13px; font-weight:700; color:#0f172a;">
+                        ความพร้อมใช้งานรวม <span style="color:#047857; font-weight:600;">({total_ok}/{total_checked})</span>
+                      </td>
+                      <td align="right" style="font-family:Consolas,'Courier New',monospace; font-size:11px; font-weight:700; color:{slash_color}; letter-spacing:1.5px;">
+                        ///////
+                      </td>
+                    </tr>
+                  </table>
+                  <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background:#ffffff; border:1.5px solid {frame_border}; border-radius:10px;">
+                    <tr>
+                      <td style="padding:6px 7px;">
+                        <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="table-layout:fixed;">
+                          <tr>
+                            {''.join(segment_cells)}
+                          </tr>
+                        </table>
+                      </td>
+                    </tr>
+                  </table>
+                  <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="margin-top:8px;">
+                    <tr>
+                      <td style="font-size:11.5px; color:#475569; line-height:1.4;">
+                        {html.escape(deep_badge_text)}
+                      </td>
+                      <td align="right" valign="middle" style="padding-left:8px; white-space:nowrap;">
+                        <span style="display:inline-block; background:{chip_bg}; border:1px solid {chip_border}; color:{chip_fg}; font-family:Consolas,'Segoe UI',monospace; font-size:9.5px; font-weight:700; padding:3px 10px; border-radius:999px;">
+                          {status_code}
+                        </span>
+                      </td>
+                    </tr>
+                  </table>
+                </td>
+              </tr>
+            </table>
+          </td>
+        </tr>
+      </table>
+    """
+
+
+def build_email_html(
+    date_th: str,
+    time_th: str,
+    total_pages: int,
+    ok_pages: int,
+    total_files: int,
+    ok_files: int,
+    pdf_deep_count: int,
+    issue_items: list,
+    min_ssl_days,
+    avg_sec,
+    logo_src: str = "",
+    gif_sources: dict = None,
+):
+    gif_sources = gif_sources or {}
+    menu_display = fix_thai_typos(TARGET_MENU_NAME)
+    total_checked = total_pages + total_files
+    total_ok = ok_pages + ok_files
+    issue_count = len(issue_items)
+    all_good = issue_count == 0
+    health_pct = round((total_ok / total_checked) * 100, 1) if total_checked > 0 else 0.0
+
+    if all_good:
+        pill_bg = "#ecfdf5"
+        pill_border = "#a7f3d0"
+        pill_text_color = "#065f46"
+        pill_dot = "#059669"
+        pill_text = "สถานะปกติทั้งหมด"
+    else:
+        pill_bg = "#fef2f2"
+        pill_border = "#fecaca"
+        pill_text_color = "#b91c1c"
+        pill_dot = "#e11d48"
+        pill_text = f"ต้องตรวจสอบ {issue_count} จุด"
+
+    speed_label, speed_dot, speed_sub, signal_level = summarize_speed(avg_sec)
+
+    signal_bars = []
+    bar_heights = (6, 10, 14, 18)
+    for lvl_idx, h_px in enumerate(bar_heights, start=1):
+        bar_c = speed_dot if lvl_idx <= signal_level else "#dcebe3"
+        signal_bars.append(
+            f'<td valign="bottom" style="padding-left:2.5px;">'
+            f'<div style="width:4.5px; height:{h_px}px; background:{bar_c}; border-radius:2px; font-size:1px; line-height:{h_px}px;">&nbsp;</div>'
+            f"</td>"
+        )
+    signal_widget = f'<table role="presentation" cellspacing="0" cellpadding="0"><tr>{"".join(signal_bars)}</tr></table>'
+
+    if min_ssl_days is None:
+        ssl_label = "ไม่มีข้อมูล HTTPS"
+        ssl_dot = "#94a3b8"
+        ssl_sub = "ไม่พบลิงก์ HTTPS"
+    elif min_ssl_days <= 30:
+        ssl_label = "ใกล้หมดอายุ"
+        ssl_dot = "#d97706"
+        ssl_sub = f"เหลือ {min_ssl_days} วัน • ควรต่ออายุ"
+    else:
+        ssl_label = "ปลอดภัยปกติ"
+        ssl_dot = "#008f5a"
+        ssl_sub = f"ใช้งานได้อีก {min_ssl_days} วัน"
+
+    logo_cell_html = ""
+    if logo_src:
+        safe_logo_src = html.escape(logo_src, quote=True)
+        logo_td_width = LOGO_SIZE_PX + 20
+        logo_cell_html = f"""
+          <td width="{logo_td_width}" valign="middle" style="padding-right:16px;">
+            <table role="presentation" cellspacing="0" cellpadding="0" style="border-radius:50%; border:2px solid #10b981; background:#ecfdf5; padding:3px;">
+              <tr>
+                <td>
+                  <img src="{safe_logo_src}" alt="" width="{LOGO_SIZE_PX}" height="{LOGO_SIZE_PX}"
+                       style="display:block; width:{LOGO_SIZE_PX}px; height:{LOGO_SIZE_PX}px; object-fit:cover; border-radius:50%; background:#ffffff;" />
+                </td>
+              </tr>
+            </table>
+          </td>
+        """
+
+    top_beam_src = gif_sources.get("top_beam.gif", "")
+    if top_beam_src:
+        safe_beam_src = html.escape(top_beam_src, quote=True)
+        top_bar_html = f"""
+          <tr>
+            <td style="padding:0; line-height:0; font-size:0; background-color:#008253;">
+              <img src="{safe_beam_src}" alt="" width="650" height="8"
+                   style="display:block; width:100%; max-width:650px; height:8px; border:0;" />
+            </td>
+          </tr>
+        """
+    else:
+        top_bar_html = """
+          <tr>
+            <td style="background-color:#008253; background-image:linear-gradient(90deg, #006b42 0%, #009963 55%, #34d399 100%); height:7px; line-height:7px; font-size:1px;">
+              &nbsp;
+            </td>
+          </tr>
+        """
+
+    deep_badge_text = (
+        f"เปิดตรวจโครงสร้างไฟล์ PDF แล้ว {pdf_deep_count} ไฟล์"
+        if HAS_PYPDF
+        else "ตรวจหัวไฟล์และขนาดไฟล์ทั้งหมด"
+    )
+
+    hud_gauge_html = build_hud_gauge_panel(
+        health_pct=health_pct,
+        all_good=all_good,
+        deep_badge_text=deep_badge_text,
+        total_ok=total_ok,
+        total_checked=total_checked,
+        hud_gif_src=gif_sources.get("hud_gauge.gif", ""),
+    )
+
+    if issue_items:
+        shown_issues = issue_items[:MAX_ISSUES_IN_EMAIL]
+        hidden_count = max(0, len(issue_items) - len(shown_issues))
+        cards = []
+        for idx, item in enumerate(shown_issues, start=1):
+            is_file = item["item_type"] == "file"
+            type_badge_bg = "#ecfdf5" if is_file else "#f0f9ff"
+            type_badge_border = "#a7f3d0" if is_file else "#bae6fd"
+            type_badge_color = "#047857" if is_file else "#0369a1"
+            type_label = "ไฟล์เอกสาร" if is_file else "หน้าเว็บ"
+
+            safe_tag = html.escape(fix_thai_typos(item["tag"]))
+            safe_name = html.escape(fix_thai_typos(item["name"]))
+            safe_reason = html.escape(fix_thai_typos(item["reason"]))
+            safe_tip = html.escape(fix_thai_typos(item["tip"]))
+            safe_url = html.escape(item["url"], quote=True)
+            safe_url_text = html.escape(item["url"])
+
+            menu_clean = fix_thai_typos(item.get("menu_name", ""))
+            source_clean = fix_thai_typos(item.get("source_page_name", ""))
+
+            loc_rows = []
+            if menu_clean and menu_clean != source_clean:
+                loc_rows.append(
+                    f"<div><strong style='color:#007a4d;'>หมวดเมนู:</strong> {html.escape(menu_clean)}</div>"
+                )
+            if source_clean:
+                loc_rows.append(
+                    f"<div><strong style='color:#007a4d;'>อยู่ในหน้าเว็บ:</strong> {html.escape(source_clean)}</div>"
+                )
+            if item.get("position_text"):
+                pos_extra = (
+                    f" &bull; รหัส/ชื่อไฟล์ท้ายลิงก์: <code style='color:#047857; background:#e6f7ef; padding:1px 6px; border-radius:5px;'>{html.escape(item['file_ref'])}</code>"
+                    if item.get("file_ref")
+                    else ""
+                )
+                loc_rows.append(
+                    f"<div><strong style='color:#007a4d;'>ตำแหน่งในหน้า:</strong> {html.escape(item['position_text'])}{pos_extra}</div>"
+                )
+            elif item.get("file_ref") and is_file:
+                loc_rows.append(
+                    f"<div><strong style='color:#007a4d;'>รหัส/ชื่อไฟล์:</strong> <code style='color:#047857; background:#e6f7ef; padding:1px 6px; border-radius:5px;'>{html.escape(item['file_ref'])}</code></div>"
+                )
+            loc_rows.append(
+                f"<div style='margin-top:4px; font-family:Consolas,\"Courier New\",monospace; font-size:11px; color:#64748b; word-break:break-all;'><strong style='color:#334155;'>ลิงก์:</strong> {safe_url_text}</div>"
+            )
+
+            location_box_html = f"""
+              <div style="background:#f7fcf9; border:1px solid #d9efe4; border-radius:11px; padding:10px 13px; font-size:12.5px; color:#334155; line-height:1.65; margin-bottom:11px;">
+                {''.join(loc_rows)}
+              </div>
+            """
+
+            buttons_html = f"""
+              <a href="{safe_url}" target="_blank" style="display:inline-block; background:#008253; color:#ffffff; text-decoration:none; font-size:13px; font-weight:600; padding:8px 16px; border-radius:9px; margin-right:8px; margin-bottom:6px;">
+                {"ทดสอบลิงก์ไฟล์" if is_file else "เปิดตรวจหน้าเว็บ"} &#8594;
+              </a>
+            """
+            if is_file and item.get("source_page_url"):
+                safe_src_url = html.escape(item["source_page_url"], quote=True)
+                buttons_html += f"""
+                  <a href="{safe_src_url}" target="_blank" style="display:inline-block; background:#ffffff; border:1px solid #a7d7bf; color:#006b42; text-decoration:none; font-size:13px; font-weight:600; padding:7px 14px; border-radius:9px; margin-bottom:6px;">
+                    เปิดหน้าเว็บที่เก็บไฟล์ &#8599;
+                  </a>
+                """
+
+            cards.append(
+                f"""
+                <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background:#ffffff; border:1px solid #e2ece7; border-left:4px solid #e11d48; border-radius:14px; margin-bottom:14px;">
+                  <tr>
+                    <td style="padding:17px 18px;">
+                      <div style="margin-bottom:8px;">
+                        <span style="display:inline-block; background:{type_badge_bg}; border:1px solid {type_badge_border}; color:{type_badge_color}; font-size:11px; font-weight:700; padding:3px 10px; border-radius:999px; margin-right:6px;">
+                          {type_label}
+                        </span>
+                        <span style="display:inline-block; background:#fef2f2; border:1px solid #fecaca; color:#be123c; font-size:11px; font-weight:700; padding:3px 10px; border-radius:999px;">
+                          &#9679; {safe_tag}
+                        </span>
+                      </div>
+                      <div style="font-size:15px; font-weight:700; color:#0f172a; line-height:1.45; margin-bottom:10px;">
+                        {idx}. {safe_name}
+                      </div>
+                      {location_box_html}
+                      <div style="font-size:13.5px; color:#334155; line-height:1.55; margin-bottom:10px;">
+                        <strong style="color:#be123c;">อาการที่พบ:</strong> {safe_reason}
+                      </div>
+                      <div style="background:#fffbeb; border:1px solid #fde68a; border-radius:10px; padding:9px 12px; font-size:12.5px; color:#78350f; line-height:1.5; margin-bottom:13px;">
+                        <strong>วิธีตรวจสอบต่อ:</strong> {safe_tip}
+                      </div>
+                      <div>{buttons_html}</div>
+                    </td>
+                  </tr>
+                </table>
+                """
+            )
+
+        extra_note = ""
+        if hidden_count > 0:
+            extra_note = f"""
+              <div style="background:#fffbeb; border:1px solid #fde68a; border-radius:10px; padding:11px 14px; font-size:13px; color:#92400e; margin-bottom:14px;">
+                ยังมีรายการที่ต้องตรวจสอบอีก <strong>{hidden_count} รายการ</strong> (ดูรายชื่อครบทั้งหมดได้ที่หน้า GitHub Actions Log)
+              </div>
+            """
+
+        alert_banner_src = gif_sources.get("alert_banner.gif", "")
+        if alert_banner_src:
+            safe_alert_src = html.escape(alert_banner_src, quote=True)
+            alert_banner_html = f"""
+              <div style="margin-bottom:10px;">
+                <img src="{safe_alert_src}" alt="รายการที่ต้องตรวจสอบ {issue_count} รายการ" width="590"
+                     style="display:block; width:100%; max-width:590px; height:auto; border-radius:12px; border:0;" />
+              </div>
+            """
+        else:
+            alert_banner_html = ""
+
+        issue_section_html = f"""
+            <div style="margin-top:24px;">
+              {alert_banner_html}
+              <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="margin-bottom:12px;">
+                <tr>
+                  <td style="font-size:15px; font-weight:700; color:#064e3b;">
+                    รายการที่ควรตรวจสอบ (เรียงตามความสำคัญ)
+                  </td>
+                  <td align="right">
+                    <span style="display:inline-block; background:#fef2f2; color:#be123c; border:1px solid #fecaca; font-size:12px; font-weight:700; padding:3px 11px; border-radius:999px;">
+                      {issue_count} รายการ
+                    </span>
+                  </td>
+                </tr>
+              </table>
+              {''.join(cards)}
+              {extra_note}
+            </div>
+        """
+    else:
+        issue_section_html = f"""
+            <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="margin-top:22px; background:#f2fbf7; border:1px solid #a7f3d0; border-radius:16px;">
+              <tr>
+                <td align="center" style="padding:26px 20px;">
+                  <div style="width:48px; height:48px; line-height:48px; border-radius:50%; background:#008f5a; color:#ffffff; font-size:22px; font-weight:700; text-align:center; margin:0 auto 12px auto;">
+                    &#10003;
+                  </div>
+                  <div style="font-size:17px; font-weight:700; color:#065f46; margin-bottom:6px;">
+                    หน้าเว็บและไฟล์เอกสารทั้งหมดพร้อมใช้งาน 100%
+                  </div>
+                  <div style="font-size:13.5px; color:#047857; line-height:1.5;">
+                    ตรวจลึกครบ {total_pages} หน้าเว็บ และ {total_files} ไฟล์เอกสาร ไม่พบไฟล์เสีย ไฟล์ว่าง หรือลิงก์ขัดข้องครับ
+                  </div>
+                </td>
+              </tr>
+            </table>
+        """
+
+    normal_note_html = ""
+    if total_ok > 0 and issue_count > 0:
+        normal_note_html = f"""
+            <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="margin-top:6px; background:#f2fbf7; border:1px solid #b7ebcf; border-radius:12px;">
+              <tr>
+                <td style="padding:13px 16px; font-size:13.5px; color:#065f46;">
+                  <span style="display:inline-block; width:20px; height:20px; line-height:20px; text-align:center; border-radius:50%; background:#008f5a; color:#ffffff; font-size:12px; font-weight:700; margin-right:8px; vertical-align:middle;">&#10003;</span>
+                  <span style="vertical-align:middle;">หน้าเว็บอีก <strong>{ok_pages} หน้า</strong> และไฟล์เอกสารอีก <strong>{ok_files} ไฟล์</strong> เปิดใช้งานได้ตามปกติทั้งหมด</span>
+                </td>
+              </tr>
+            </table>
+        """
+
+    issue_num_color = "#e11d48" if issue_count > 0 else "#008f5a"
+    issue_card_bg = "#fff8f8" if issue_count > 0 else "#ffffff"
+    issue_card_border = "#fecdd3" if issue_count > 0 else "#dcebe3"
+    issue_top_bar = "#e11d48" if issue_count > 0 else "#008f5a"
+    safe_base_url = html.escape(BASE_URL, quote=True)
+
+    return f"""<!DOCTYPE html>
+<html lang="th">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+</head>
+<body style="margin:0; padding:0; background-color:#f2f8f5; font-family:Tahoma,'Segoe UI','Leelawadee UI',Arial,sans-serif; color:#0f172a;">
+  <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background-color:#f2f8f5; padding:26px 12px;">
+    <tr>
+      <td align="center">
+        <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width:650px; background:#ffffff; border-radius:22px; overflow:hidden; border:1px solid #d4e9de;">
+
+          <!-- TOP ANIMATED SCANNING BEAM BAR -->
+          {top_bar_html}
+
+          <!-- CLEAN AIRY OFFICIAL HEADER -->
+          <tr>
+            <td style="background:#ffffff; padding:24px 26px 20px 26px; border-bottom:1px solid #e6f2ec;">
+              <table role="presentation" width="100%" cellspacing="0" cellpadding="0">
+                <tr>
+                  {logo_cell_html}
+                  <td valign="middle">
+                    <div style="font-size:13px; font-weight:700; color:#007a4d; line-height:1.4;">
+                      {html.escape(ORG_FULL_NAME)}
+                    </div>
+                    <div style="font-size:21px; font-weight:700; color:#0f172a; line-height:1.35; margin-top:2px;">
+                      รายงานตรวจเว็บและไฟล์เอกสาร
+                    </div>
+                    <div style="margin-top:9px;">
+                      <span style="display:inline-block; background:{pill_bg}; border:1px solid {pill_border}; color:{pill_text_color}; font-size:12px; font-weight:700; padding:4px 12px; border-radius:999px;">
+                        <span style="color:{pill_dot};">&#9679;</span>&nbsp;{pill_text}
+                      </span>
+                    </div>
+                  </td>
+                </tr>
+              </table>
+
+              <!-- AIRY METADATA STRIP -->
+              <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="margin-top:16px; background:#f8fcfa; border:1px solid #e2f0e8; border-radius:10px;">
+                <tr>
+                  <td style="padding:9px 13px; font-size:12.5px; color:#475569; line-height:1.5;">
+                    เมนูที่ตรวจ: <strong style="color:#065f46;">{html.escape(menu_display)}</strong> (เจาะลึก 3 ชั้น)
+                    &nbsp;&bull;&nbsp;
+                    <span style="color:#334155;">{html.escape(date_th)} เวลา {html.escape(time_th)}</span>
+                  </td>
+                </tr>
+              </table>
+
+              <!-- RETINA HUD GAUGE + CORNER & EDGE EFFECTS -->
+              {hud_gauge_html}
+            </td>
+          </tr>
+
+          <!-- MAIN AIRY DASHBOARD BODY -->
+          <tr>
+            <td style="padding:22px 26px 26px 26px; background:#ffffff;">
+
+              <!-- CLEAN MODERN KPI CARDS -->
+              <table role="presentation" width="100%" cellspacing="0" cellpadding="0">
+                <tr>
+                  <td width="33.33%" style="padding-right:6px;">
+                    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background:#ffffff; border:1px solid #dcebe3; border-top:3px solid #0ea5e9; border-radius:14px;">
+                      <tr>
+                        <td align="center" style="padding:14px 8px;">
+                          <div style="font-family:Consolas,'Segoe UI',monospace; font-size:9.5px; font-weight:700; color:#0284c7; letter-spacing:1px; margin-bottom:2px;">WEB PAGES</div>
+                          <div style="font-size:12px; font-weight:600; color:#475569; margin-bottom:5px;">หน้าเว็บที่ตรวจ</div>
+                          <div style="font-family:Consolas,'Segoe UI',monospace; font-size:24px; font-weight:700; color:#0f172a; line-height:1.1;">{ok_pages}/{total_pages}</div>
+                          <div style="font-size:11px; color:#64748b; margin-top:4px;">ปกติ / ทั้งหมด</div>
+                        </td>
+                      </tr>
+                    </table>
+                  </td>
+                  <td width="33.33%" style="padding:0 3px;">
+                    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background:#ffffff; border:1px solid #cce9db; border-top:3px solid #008f5a; border-radius:14px;">
+                      <tr>
+                        <td align="center" style="padding:14px 8px;">
+                          <div style="font-family:Consolas,'Segoe UI',monospace; font-size:9.5px; font-weight:700; color:#008f5a; letter-spacing:1px; margin-bottom:2px;">DOCUMENTS</div>
+                          <div style="font-size:12px; font-weight:600; color:#475569; margin-bottom:5px;">ไฟล์เอกสารย่อย</div>
+                          <div style="font-family:Consolas,'Segoe UI',monospace; font-size:24px; font-weight:700; color:#007a4d; line-height:1.1;">{ok_files}/{total_files}</div>
+                          <div style="font-size:11px; color:#059669; margin-top:4px;">เปิดได้ / ทั้งหมด</div>
+                        </td>
+                      </tr>
+                    </table>
+                  </td>
+                  <td width="33.33%" style="padding-left:6px;">
+                    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background:{issue_card_bg}; border:1px solid {issue_card_border}; border-top:3px solid {issue_top_bar}; border-radius:14px;">
+                      <tr>
+                        <td align="center" style="padding:14px 8px;">
+                          <div style="font-family:Consolas,'Segoe UI',monospace; font-size:9.5px; font-weight:700; color:{issue_num_color}; letter-spacing:1px; margin-bottom:2px;">ALERTS</div>
+                          <div style="font-size:12px; font-weight:600; color:#475569; margin-bottom:5px;">ต้องตรวจสอบ</div>
+                          <div style="font-family:Consolas,'Segoe UI',monospace; font-size:24px; font-weight:700; color:{issue_num_color}; line-height:1.1;">{issue_count}</div>
+                          <div style="font-size:11px; color:{issue_num_color}; margin-top:4px;">{"ควรเช็กด่วน" if issue_count > 0 else "ไม่พบจุดเสีย"}</div>
+                        </td>
+                      </tr>
+                    </table>
+                  </td>
+                </tr>
+              </table>
+
+              <!-- TELEMETRY STRIP -->
+              <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="margin-top:12px;">
+                <tr>
+                  <td width="50%" style="padding-right:6px;">
+                    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background:#f9fdfb; border:1px solid #dcebe3; border-radius:14px;">
+                      <tr>
+                        <td style="padding:13px 15px;">
+                          <table role="presentation" width="100%" cellspacing="0" cellpadding="0">
+                            <tr>
+                              <td>
+                                <div style="font-size:11px; font-weight:700; color:#047857; margin-bottom:3px;">
+                                  ความเร็วการตอบสนอง
+                                </div>
+                                <div style="font-size:14px; font-weight:700; color:#0f172a;">
+                                  <span style="color:{speed_dot};">&#9679;</span>&nbsp;{html.escape(speed_label)}
+                                </div>
+                                <div style="font-size:12px; color:#64748b; margin-top:2px;">
+                                  {html.escape(speed_sub)}
+                                </div>
+                              </td>
+                              <td align="right" valign="bottom">
+                                {signal_widget}
+                              </td>
+                            </tr>
+                          </table>
+                        </td>
+                      </tr>
+                    </table>
+                  </td>
+                  <td width="50%" style="padding-left:6px;">
+                    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background:#f9fdfb; border:1px solid #dcebe3; border-radius:14px;">
+                      <tr>
+                        <td style="padding:13px 15px;">
+                          <div style="font-size:11px; font-weight:700; color:#047857; margin-bottom:3px;">
+                            ความปลอดภัยเว็บไซต์ (HTTPS)
+                          </div>
+                          <div style="font-size:14px; font-weight:700; color:#0f172a;">
+                            <span style="color:{ssl_dot};">&#9679;</span>&nbsp;{html.escape(ssl_label)}
+                          </div>
+                          <div style="font-size:12px; color:#64748b; margin-top:2px;">
+                            {html.escape(ssl_sub)}
+                          </div>
+                        </td>
+                      </tr>
+                    </table>
+                  </td>
+                </tr>
+              </table>
+
+              {issue_section_html}
+              {normal_note_html}
+            </td>
+          </tr>
+
+          <!-- CLEAN AIRY FOOTER -->
+          <tr>
+            <td style="background:#f6fbf8; border-top:1px solid #dcebe3; padding:18px 26px; text-align:center;">
+              <a href="{safe_base_url}" target="_blank" style="display:inline-block; background:#ffffff; border:1px solid #9bd7ba; color:#007a4d; text-decoration:none; font-size:12.5px; font-weight:600; padding:8px 16px; border-radius:9px; margin-bottom:10px;">
+                เปิดหน้าหลักเว็บไซต์กองแผนงาน กรมอนามัย &#8599;
+              </a>
+              <div style="font-size:12px; color:#64748b; line-height:1.6;">
+                ระบบตรวจเอกสารอัตโนมัติ &bull; {html.escape(ORG_FULL_NAME)} (planning.anamai.moph.go.th)
+              </div>
+            </td>
+          </tr>
+
+        </table>
+      </td>
+    </tr>
+  </table>
+</body>
+</html>"""
+
+
+def build_email_plain(
+    date_th: str,
+    time_th: str,
+    total_pages: int,
+    ok_pages: int,
+    total_files: int,
+    ok_files: int,
+    issue_items: list,
+    min_ssl_days,
+):
+    menu_display = fix_thai_typos(TARGET_MENU_NAME)
+    lines = [
+        f"{ORG_FULL_NAME} — รายงานตรวจเว็บและไฟล์เอกสาร เมนู: {menu_display}",
+        f"ประจำวันที่ {date_th} เวลา {time_th}",
+        f"หน้าเว็บ: ปกติ {ok_pages}/{total_pages} | ไฟล์เอกสารย่อย: ปกติ {ok_files}/{total_files} | ต้องตรวจสอบ: {len(issue_items)}",
+        "",
+    ]
+    if issue_items:
+        lines.append("รายการที่ควรตรวจสอบ:")
+        for idx, item in enumerate(issue_items, start=1):
+            label = "ไฟล์" if item["item_type"] == "file" else "หน้าเว็บ"
+            lines.append(f"{idx}. [{label} | {fix_thai_typos(item['tag'])}] {fix_thai_typos(item['name'])}")
+            if item.get("menu_name"):
+                lines.append(f"   หมวดเมนู: {fix_thai_typos(item['menu_name'])}")
+            if item.get("source_page_name"):
+                lines.append(f"   อยู่ในหน้า: {fix_thai_typos(item['source_page_name'])}")
+            if item.get("position_text"):
+                lines.append(f"   ตำแหน่ง: {item['position_text']} (รหัส: {item.get('file_ref', '-')})")
+            lines.append(f"   สาเหตุ: {fix_thai_typos(item['reason'])}")
+            lines.append(f"   ลิงก์: {item['url']}")
+    else:
+        lines.append("หน้าเว็บและไฟล์เอกสารทั้งหมดพร้อมใช้งาน 100%")
+
+    if min_ssl_days is not None:
+        lines.append(f"\nความปลอดภัยเว็บไซต์ (HTTPS): ใช้งานได้อีก {min_ssl_days} วัน")
+
+    return "\n".join(lines)
+
+
+def send_morning_email(
+    subject: str,
+    plain_body: str,
+    html_body: str,
+    inline_assets: dict = None,
+):
+    sender = os.environ["GMAIL_SENDER"]
+    app_password = os.environ["GMAIL_APP_PASSWORD"]
+    receiver = os.environ["GMAIL_RECEIVER"]
+
+    inline_assets = {k: v for k, v in (inline_assets or {}).items() if v}
+
+    if inline_assets:
+        msg = MIMEMultipart("related")
+        msg["Subject"] = subject
+        msg["From"] = sender
+        msg["To"] = receiver
+
+        msg_alt = MIMEMultipart("alternative")
+        msg_alt.attach(MIMEText(plain_body, "plain", "utf-8"))
+        msg_alt.attach(MIMEText(html_body, "html", "utf-8"))
+        msg.attach(msg_alt)
+
+        for filename, asset_bytes in inline_assets.items():
+            subtype = detect_image_subtype(asset_bytes) or "png"
+            cid_id = filename.rsplit(".", 1)[0]
+            img_part = MIMEImage(asset_bytes, _subtype=subtype)
+            img_part.add_header("Content-ID", f"<{cid_id}>")
+            img_part.add_header("X-Attachment-Id", cid_id)
+            img_part.add_header("Content-Disposition", "inline", filename=filename)
+            msg.attach(img_part)
+    else:
+        msg = MIMEMultipart("alternative")
+        msg["Subject"] = subject
+        msg["From"] = sender
+        msg["To"] = receiver
+
+        msg.attach(MIMEText(plain_body, "plain", "utf-8"))
+        msg.attach(MIMEText(html_body, "html", "utf-8"))
+
+    with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=20) as server:
+        server.login(sender, app_password)
+        server.send_message(msg)
+
+
+def main():
+    session = create_session()
+    logo_info = resolve_email_logo(session)
+
+    print(
+        f"สถานะโหมดตรวจ PDF (pypdf): {'เปิดใช้งาน (ตรวจหน้า 1 และรองรับเอกสาร 1 หน้า)' if HAS_PYPDF else 'ตรวจหัวไฟล์+ขนาด'} | โหมด HUD เคลื่อนไหว (Pillow): {'พร้อมใช้งาน' if HAS_PIL else 'ไม่ได้ติดตั้ง (ใช้ HTML)'}",
+        flush=True,
+    )
+
+    menu_targets = crawl_download_menu(session, BASE_URL)
+
+    https_domains = sorted(
+        {t["domain"] for t in menu_targets if t["url"].startswith("https://") and t["domain"]}
+    )
+    ssl_cache = {}
+    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
+        fut_map = {executor.submit(check_ssl_days_left, d): d for d in https_domains}
+        for fut in as_completed(fut_map):
+            ssl_cache[fut_map[fut]] = fut.result()
+
+    valid_ssl_days = [d for d in ssl_cache.values() if d is not None]
+    min_ssl_days = min(valid_ssl_days) if valid_ssl_days else None
+
+    visited_pages = {BASE_URL}
+    for t in menu_targets:
+        visited_pages.add(t["url"])
+
+    total_pages = 0
+    ok_pages = 0
+    total_files = 0
+    ok_files = 0
+    pdf_deep_count = 0
+    valid_secs = []
+    issue_items = []
+
+    discovered_subpages = []
+    seen_subpage_urls = set(visited_pages)
+    discovered_files = []
+    seen_file_urls = set()
+
+    print(f"[ขั้นที่ 2] กำลังสแกนหน้าหมวดหมู่ในเมนู {len(menu_targets)} หน้า ...", flush=True)
+    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
+        fut_to_item = {
+            executor.submit(
+                fetch_and_scan_page,
+                session,
+                {**item, "menu_name": item["name"], "parent_url": BASE_URL},
+                True,
+            ): item
+            for item in menu_targets
+        }
+        for fut in as_completed(fut_to_item):
+            item = fut_to_item[fut]
+            res = fut.result()
+            if isinstance(res.get("elapsed_sec"), (int, float)):
+                valid_secs.append(res["elapsed_sec"])
+
+            if res["kind"] == "direct_file":
+                total_files += 1
+                seen_file_urls.add(item["url"])
+                if res.get("pdf_deep"):
+                    pdf_deep_count += 1
+                if res["ok"]:
+                    ok_files += 1
+                else:
+                    issue_items.append(
+                        {
+                            "item_type": "file",
+                            "raw_status": res.get("status"),
+                            "name": fix_thai_typos(res.get("cd_filename") or item["name"]),
+                            "url": item["url"],
+                            "file_ref": get_url_file_ref(item["url"]),
+                            "menu_name": f"เมนู {TARGET_MENU_NAME}",
+                            "source_page_name": f"เมนู {TARGET_MENU_NAME}",
+                            "source_page_url": BASE_URL,
+                            "position_text": "",
+                            "tag": res["tag"],
+                            "reason": res["reason"],
+                            "tip": res["tip"],
+                            "priority": res.get("priority", 1),
+                        }
+                    )
+            else:
+                total_pages += 1
+                if res["ok"]:
+                    ok_pages += 1
+                    for f in res["files"]:
+                        if f["url"] not in seen_file_urls and len(discovered_files) < MAX_TOTAL_FILES:
+                            seen_file_urls.add(f["url"])
+                            discovered_files.append(f)
+                    for sp in res["subpages"]:
+                        if sp["url"] not in seen_subpage_urls and len(discovered_subpages) < MAX_TOTAL_SUBPAGES:
+                            seen_subpage_urls.add(sp["url"])
+                            discovered_subpages.append(sp)
+                else:
+                    issue_items.append(
+                        {
+                            "item_type": "page",
+                            "raw_status": res.get("status"),
+                            "name": fix_thai_typos(item["name"]),
+                            "url": item["url"],
+                            "file_ref": "",
+                            "menu_name": f"เมนู {TARGET_MENU_NAME}",
+                            "source_page_name": f"เมนู {TARGET_MENU_NAME}",
+                            "source_page_url": BASE_URL,
+                            "position_text": "",
+                            "tag": res["tag"],
+                            "reason": res["reason"],
+                            "tip": res["tip"],
+                            "priority": res.get("priority", 1),
+                        }
+                    )
+
+    print(f"[ขั้นที่ 3] พบหน้ารายการย่อย {len(discovered_subpages)} หน้า — กำลังเข้าไปดึงไฟล์ดาวน์โหลด ...", flush=True)
+    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
+        fut_to_sp = {
+            executor.submit(fetch_and_scan_page, session, sp, False): sp
+            for sp in discovered_subpages
+        }
+        for fut in as_completed(fut_to_sp):
+            sp = fut_to_sp[fut]
+            res = fut.result()
+            if isinstance(res.get("elapsed_sec"), (int, float)):
+                valid_secs.append(res["elapsed_sec"])
+
+            if res["kind"] == "direct_file":
+                total_files += 1
+                seen_file_urls.add(sp["url"])
+                if res.get("pdf_deep"):
+                    pdf_deep_count += 1
+                if res["ok"]:
+                    ok_files += 1
+                else:
+                    issue_items.append(
+                        {
+                            "item_type": "file",
+                            "raw_status": res.get("status"),
+                            "name": fix_thai_typos(res.get("cd_filename") or sp["name"]),
+                            "url": sp["url"],
+                            "file_ref": get_url_file_ref(sp["url"]),
+                            "menu_name": fix_thai_typos(sp.get("menu_name", "")),
+                            "source_page_name": fix_thai_typos(sp.get("parent_menu", "")),
+                            "source_page_url": sp.get("parent_url", ""),
+                            "position_text": "",
+                            "tag": res["tag"],
+                            "reason": res["reason"],
+                            "tip": res["tip"],
+                            "priority": res.get("priority", 1),
+                        }
+                    )
+            else:
+                total_pages += 1
+                if res["ok"]:
+                    ok_pages += 1
+                    for f in res["files"]:
+                        if f["url"] not in seen_file_urls and len(discovered_files) < MAX_TOTAL_FILES:
+                            seen_file_urls.add(f["url"])
+                            discovered_files.append(f)
+                else:
+                    issue_items.append(
+                        {
+                            "item_type": "page",
+                            "raw_status": res.get("status"),
+                            "name": fix_thai_typos(sp["name"]),
+                            "url": sp["url"],
+                            "file_ref": "",
+                            "menu_name": fix_thai_typos(sp.get("menu_name", "")),
+                            "source_page_name": fix_thai_typos(sp.get("parent_menu", "")),
+                            "source_page_url": sp.get("parent_url", ""),
+                            "position_text": "",
+                            "tag": res["tag"],
+                            "reason": res["reason"],
+                            "tip": res["tip"],
+                            "priority": res.get("priority", 1),
+                        }
+                    )
+
+    print(f"[ขั้นที่ 4] พบไฟล์เอกสารย่อยทั้งหมด {len(discovered_files)} ไฟล์ — กำลังตรวจความสมบูรณ์ทีละไฟล์ ...", flush=True)
+    completed_files = 0
+    with ThreadPoolExecutor(max_workers=FILE_CHECK_WORKERS) as executor:
+        fut_to_file = {
+            executor.submit(check_file_deep, session, f, True): f
+            for f in discovered_files
+        }
+        for fut in as_completed(fut_to_file):
+            f = fut_to_file[fut]
+            res = fut.result()
+            completed_files += 1
+            total_files += 1
+
+            if isinstance(res.get("elapsed_sec"), (int, float)):
+                valid_secs.append(res["elapsed_sec"])
+            if res.get("pdf_deep"):
+                pdf_deep_count += 1
+
+            if res["ok"]:
+                ok_files += 1
+                print(
+                    f"  [ไฟล์ {completed_files}/{len(discovered_files)}] ผ่าน ({format_size(res['size_bytes'])}) | {res['note']} | {f['name'][:60]}",
+                    flush=True,
+                )
+            else:
+                display_name = fix_thai_typos(f["name"])
+                if res.get("cd_filename") and res["cd_filename"] not in display_name:
+                    display_name = f"{display_name} ({res['cd_filename']})"
+                print(
+                    f"  [ไฟล์ {completed_files}/{len(discovered_files)}] พบปัญหา: {res['tag']} | {display_name[:70]} -> {f['url']}",
+                    flush=True,
+                )
+                issue_items.append(
+                    {
+                        "item_type": "file",
+                        "raw_status": res.get("status"),
+                        "name": display_name,
+                        "url": f["url"],
+                        "file_ref": f.get("file_ref") or get_url_file_ref(f["url"]),
+                        "menu_name": fix_thai_typos(f.get("menu_name", "")),
+                        "source_page_name": fix_thai_typos(f.get("source_page_name", "")),
+                        "source_page_url": f.get("source_page_url", ""),
+                        "position_text": f.get("position_text", ""),
+                        "tag": res["tag"],
+                        "reason": res["reason"],
+                        "tip": res["tip"],
+                        "priority": res.get("priority", 1),
+                    }
+                )
+
+    transient_candidates = [
+        it for it in issue_items if it.get("raw_status") in RETRY_STATUSES or it.get("raw_status") == "TIMEOUT"
+    ]
+    if transient_candidates:
+        print(
+            f"[ขั้นที่ 5] พัก 5 วินาที แล้วทดสอบเปิดเดี่ยวซ้ำเฉพาะรายการที่ติด 500/ช้า ({len(transient_candidates)} รายการ) ...",
+            flush=True,
+        )
+        time.sleep(5.0)
+        fresh_session = create_session()
+        confirmed_issues = []
+        for it in issue_items:
+            if it not in transient_candidates:
+                confirmed_issues.append(it)
+                continue
+
+            time.sleep(1.0)
+            if it["item_type"] == "file":
+                recheck = check_file_deep(
+                    fresh_session,
+                    {"url": it["url"], "source_page_url": it.get("source_page_url", "")},
+                    polite_pause=False,
+                )
+                if recheck["ok"]:
+                    ok_files += 1
+                    if recheck.get("pdf_deep"):
+                        pdf_deep_count += 1
+                    print(f"  [ตรวจซ้ำยืนยัน] เปิดได้ปกติแล้ว (ตัดออกจากรายการเสีย): {it['name'][:65]}", flush=True)
+                else:
+                    it["tag"] = recheck["tag"]
+                    it["reason"] = recheck["reason"]
+                    confirmed_issues.append(it)
+            else:
+                recheck = fetch_and_scan_page(
+                    fresh_session,
+                    {"name": it["name"], "url": it["url"], "parent_url": it.get("source_page_url", BASE_URL)},
+                    discover_subpages=False,
+                )
+                if recheck["ok"]:
+                    ok_pages += 1
+                    print(f"  [ตรวจซ้ำยืนยัน] หน้าเว็บเปิดได้ปกติแล้ว (ตัดออกจากรายการเสีย): {it['name'][:65]}", flush=True)
+                else:
+                    it["tag"] = recheck["tag"]
+                    it["reason"] = recheck["reason"]
+                    confirmed_issues.append(it)
+
+        issue_items = confirmed_issues
+
+    if min_ssl_days is not None and min_ssl_days <= 30:
+        issue_items.insert(
+            0,
+            {
+                "item_type": "page",
+                "name": "ใบรับรองความปลอดภัยเว็บไซต์ (HTTPS / SSL)",
+                "url": BASE_URL,
+                "file_ref": "",
+                "menu_name": "ทั้งเว็บไซต์กองแผนงาน",
+                "source_page_name": "ทั้งเว็บไซต์กองแผนงาน",
+                "source_page_url": BASE_URL,
+                "position_text": "",
+                "tag": "ใบรับรองใกล้หมดอายุ",
+                "reason": f"ใบรับรองความปลอดภัย (HTTPS) เหลือเวลาใช้งานอีก {min_ssl_days} วัน",
+                "tip": "แจ้งฝ่ายไอทีเตรียมต่ออายุใบรับรองก่อนครบกำหนด",
+                "priority": 0,
+            },
+        )
+
+    issue_items.sort(key=lambda x: (x.get("priority", 2), 0 if x["item_type"] == "file" else 1))
+
+    now_th = datetime.now(TH_TZ)
+    date_th, time_th = format_thai_datetime(now_th)
+    avg_sec = (sum(valid_secs) / len(valid_secs)) if valid_secs else None
+
+    total_checked = total_pages + total_files
+    total_ok = ok_pages + ok_files
+    issue_count = len(issue_items)
+    all_good = issue_count == 0
+    health_pct = round((total_ok / total_checked) * 100, 1) if total_checked > 0 else 0.0
+
+    assets_to_publish = {}
+    top_beam_bytes = generate_top_beam_gif(all_good=all_good)
+    if top_beam_bytes:
+        assets_to_publish["top_beam.gif"] = top_beam_bytes
+
+    hud_gif_bytes = generate_animated_hud_gif(
+        health_pct=health_pct,
+        all_good=all_good,
+        total_ok=total_ok,
+        total_checked=total_checked,
+        pdf_deep_count=pdf_deep_count,
+    )
+    if hud_gif_bytes:
+        assets_to_publish["hud_gauge.gif"] = hud_gif_bytes
+
+    if issue_count > 0:
+        alert_banner_bytes = generate_alert_header_gif(issue_count=issue_count)
+        if alert_banner_bytes:
+            assets_to_publish["alert_banner.gif"] = alert_banner_bytes
+
+    logo_filename = logo_info.get("filename", "")
+    if logo_info.get("mode") == "bytes" and logo_info.get("bytes") and logo_filename:
+        assets_to_publish[logo_filename] = logo_info["bytes"]
+
+    hosted_urls = publish_assets_to_github_branch(assets_to_publish)
+
+    logo_src = ""
+    if logo_filename and logo_filename in hosted_urls:
+        logo_src = hosted_urls[logo_filename]
+    elif logo_info.get("fallback_url"):
+        logo_src = logo_info["fallback_url"]
+    elif logo_filename and logo_filename in assets_to_publish:
+        logo_src = f"cid:{logo_filename.rsplit('.', 1)[0]}"
+
+    gif_sources = {}
+    cid_assets_to_attach = {}
+    for fname, payload in assets_to_publish.items():
+        if fname in hosted_urls:
+            gif_sources[fname] = hosted_urls[fname]
+        else:
+            gif_sources[fname] = f"cid:{fname.rsplit('.', 1)[0]}"
+            cid_assets_to_attach[fname] = payload
+
+    menu_display = fix_thai_typos(TARGET_MENU_NAME)
+    if issue_count == 0:
+        subject = f"[ปกติ 100%] ตรวจเว็บและไฟล์ {total_files} ไฟล์ เมนู {menu_display} ({date_th})"
+    else:
+        subject = f"[พบ {issue_count} จุดต้องเช็ก] ตรวจเว็บและไฟล์ เมนู {menu_display} ({date_th})"
+
+    plain_body = build_email_plain(
+        date_th, time_th, total_pages, ok_pages, total_files, ok_files, issue_items, min_ssl_days
+    )
+    html_body = build_email_html(
+        date_th,
+        time_th,
+        total_pages,
+        ok_pages,
+        total_files,
+        ok_files,
+        pdf_deep_count,
+        issue_items,
+        min_ssl_days,
+        avg_sec,
+        logo_src=logo_src,
+        gif_sources=gif_sources,
+    )
+
+    send_morning_email(subject, plain_body, html_body, inline_assets=cid_assets_to_attach)
+    print(
+        f"เสร็จสมบูรณ์! ตรวจหน้าเว็บ {ok_pages}/{total_pages} หน้า และไฟล์เอกสาร {ok_files}/{total_files} ไฟล์ (PDF ตรวจโครงสร้าง: {pdf_deep_count} ไฟล์)",
+        flush=True,
+    )
+
+
+if __name__ == "__main__":
+    main()
