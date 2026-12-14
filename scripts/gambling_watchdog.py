@@ -29,23 +29,23 @@ try:
 except ImportError:
     HAS_PIL = False
 
-# ================== ตั้งค่าหลัก (ปรับแก้ได้ตามต้องการ) ==================
+# ================== ตั้งค่าหลัก ==================
 TARGET_ROOT_URL = "https://www.anamai.moph.go.th/th/"
-ALLOWED_DOMAIN_SUFFIX = "anamai.moph.go.th"
+ALLOWED_MAIN_HOSTS = ("www.anamai.moph.go.th", "anamai.moph.go.th")
 ORG_FULL_NAME = "กรมอนามัย กระทรวงสาธารณสุข"
 
-# True = ส่งอีเมลเฉพาะตอนพบลิงก์/แบนเนอร์ที่เชื่อมไปเว็บพนันจริง | False = ส่งรายงานสรุปทุก 08.00 และ 17.00 น.
+# True = ส่งอีเมลเฉพาะตอนพบจุดต้องสงสัย | False = ส่งรายงานสรุปทุก 08.00 และ 17.00 น.
 SEND_EMAIL_ONLY_WHEN_FOUND = True
 
-# ขอบเขตการกวาดตรวจหน้าเว็บสาธารณะ
-MAX_CRAWL_DEPTH = 3
-MAX_PAGES_TO_SCAN = 200
-MAX_CLOAKING_CHECK_PAGES = 18
-MAX_ISSUES_IN_EMAIL = 45
+# ล็อกเฉพาะกรมอนามัยหลัก ตั้งลิมิตสูงสุด 800 หน้า
+MAX_CRAWL_DEPTH = 5
+MAX_PAGES_TO_SCAN = 800
+MAX_CLOAKING_CHECK_PAGES = 20
+MAX_ISSUES_IN_EMAIL = 60
 
-MAX_WORKERS = 4
-POLITE_DELAY_SEC = 0.25
-REQUEST_TIMEOUT = (7, 16)
+MAX_WORKERS = 8
+POLITE_DELAY_SEC = 0.08
+REQUEST_TIMEOUT = (6, 12)
 
 # โลโก้และตั้งค่าภาพเคลื่อนไหว
 CUSTOM_LOGO_URL = "https://i.postimg.cc/Njp510Cj/Gemini-Generated-Image-eu6fm9eu6fm9eu6f.jpg"
@@ -63,7 +63,7 @@ LOCAL_LOGO_CANDIDATE_PATHS = (
     "logo.jpg",
     "logo.jpeg",
 )
-# =====================================================================
+# =================================================
 
 TH_TZ = timezone(timedelta(hours=7))
 
@@ -134,17 +134,6 @@ CONTEXTUAL_GAMBLING_TERMS = (
     "ทีเด็ดบอล",
     "คาสิโน",
     "แจ็คพอตแตก",
-)
-
-SEARCH_DORK_QUERIES = (
-    'site:anamai.moph.go.th "พนันออนไลน์"',
-    'site:anamai.moph.go.th "สล็อต"',
-    'site:anamai.moph.go.th "บาคาร่า"',
-    'site:anamai.moph.go.th "แทงบอล"',
-    'site:anamai.moph.go.th "คาสิโนสด"',
-    'site:anamai.moph.go.th "เว็บตรง"',
-    'site:anamai.moph.go.th "เครดิตฟรี"',
-    'site:anamai.moph.go.th "ufabet"',
 )
 
 HIGH_RISK_TLDS = (
@@ -291,28 +280,16 @@ MOBILE_GOOGLE_REF_HEADERS = {
     "Referer": "https://www.google.com/",
 }
 
-GOOGLEBOT_HEADERS = {
-    "User-Agent": (
-        "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)"
-    ),
-    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-    "Accept-Language": "th-TH,th;q=0.9,en;q=0.8",
-}
-
-DECEPTIVE_HIDDEN_CSS_REGEX = re.compile(
-    r"(font-size\s*:\s*0(?:px|em|rem|%)?\b|opacity\s*:\s*0(?:\.0+)?\b|"
+INLINE_HIDDEN_CSS_REGEX = re.compile(
+    r"(display\s*:\s*none|visibility\s*:\s*hidden|opacity\s*:\s*0(?:\.0+)?\b|"
+    r"font-size\s*:\s*0(?:px|em|rem|%)?\b|"
     r"(?:left|top|text-indent)\s*:\s*-\d{3,}px|"
     r"(?:height|width)\s*:\s*(?:0|1)px\b)",
     re.I,
 )
 
-COLLAPSED_CSS_REGEX = re.compile(
-    r"(display\s*:\s*none|visibility\s*:\s*hidden)",
-    re.I,
-)
-
-SHORTLINK_CACHE = {}
-SHORTLINK_LOCK = threading.Lock()
+EXTERNAL_DEST_CACHE = {}
+EXTERNAL_CACHE_LOCK = threading.Lock()
 
 
 def create_session():
@@ -331,19 +308,18 @@ def format_thai_datetime(dt: datetime):
     return date_th, time_th
 
 
-def is_anamai_url(url: str):
+def is_anamai_main_url(url: str):
+    """เฉพาะโดเมนหลักของกรมอนามัยเท่านั้น ไม่ไปกรมย่อย/โดเมนย่อยอื่น"""
     parsed = urlparse(url)
     host = (parsed.hostname or "").lower()
-    return parsed.scheme in ("http", "https") and (
-        host == ALLOWED_DOMAIN_SUFFIX or host.endswith("." + ALLOWED_DOMAIN_SUFFIX)
-    )
+    return parsed.scheme in ("http", "https") and host in ALLOWED_MAIN_HOSTS
 
 
 def is_safe_domain(hostname: str):
     host = (hostname or "").lower().strip(".")
     if not host:
         return True
-    if host == ALLOWED_DOMAIN_SUFFIX or host.endswith("." + ALLOWED_DOMAIN_SUFFIX):
+    if host in ALLOWED_MAIN_HOSTS:
         return True
     if host in SAFE_EXTERNAL_DOMAINS:
         return True
@@ -397,20 +373,6 @@ def find_gambling_terms(text: str):
     return strong_hits, context_hits
 
 
-def extract_context_snippet(text: str, keyword: str, radius: int = 65):
-    if not text or not keyword:
-        return ""
-    clean = re.sub(r"\s+", " ", text).strip()
-    idx = clean.lower().find(keyword.lower())
-    if idx == -1:
-        return clean[:140]
-    start = max(0, idx - radius)
-    end = min(len(clean), idx + len(keyword) + radius)
-    prefix = "..." if start > 0 else ""
-    suffix = "..." if end < len(clean) else ""
-    return f"{prefix}{clean[start:end]}{suffix}"
-
-
 def extract_page_title(soup: BeautifulSoup, fallback: str):
     if soup.title and soup.title.string:
         t = re.sub(r"\s+", " ", soup.title.string).strip()
@@ -424,21 +386,21 @@ def extract_page_title(soup: BeautifulSoup, fallback: str):
     return fallback[:160]
 
 
-def inspect_shortlink_destination(session, short_url: str):
-    """ตามแกะปลายทางจริงของลิงก์ย่อเพื่อดูว่าเชื่อมไปเว็บพนันจริงหรือไม่"""
-    with SHORTLINK_LOCK:
-        if short_url in SHORTLINK_CACHE:
-            return SHORTLINK_CACHE[short_url]
+def inspect_external_destination(session, ext_url: str):
+    """ตามแกะปลายทางของปุ่ม/ลิงก์ภายนอก (เช่น ลิงก์ย่อหรือเว็บนอกที่ไม่ใช่ .go.th) ว่าปลายทางมีเว็บพนันหรือไม่"""
+    with EXTERNAL_CACHE_LOCK:
+        if ext_url in EXTERNAL_DEST_CACHE:
+            return EXTERNAL_DEST_CACHE[ext_url]
 
     result = {
-        "is_suspicious": False,
-        "final_url": short_url,
+        "is_gambling": False,
+        "final_url": ext_url,
         "reason": "",
     }
     try:
         with session.get(
-            short_url,
-            timeout=(5, 10),
+            ext_url,
+            timeout=(4, 8),
             allow_redirects=True,
             stream=True,
         ) as resp:
@@ -448,8 +410,8 @@ def inspect_shortlink_destination(session, short_url: str):
 
             url_strong, _ = find_gambling_terms(unquote(final_url))
             if has_high_risk_tld(final_host) or url_strong:
-                result["is_suspicious"] = True
-                result["reason"] = f"ปลายทางชี้ไปโดเมนเสี่ยง/พนัน ({final_url})"
+                result["is_gambling"] = True
+                result["reason"] = f"ปลายทางชี้ไปโดเมนเสี่ยง/เว็บพนัน ({final_url})"
             elif not is_safe_domain(final_host):
                 ctype = (resp.headers.get("Content-Type") or "").lower()
                 if "text/html" in ctype or "xhtml" in ctype or not ctype:
@@ -460,63 +422,73 @@ def inspect_shortlink_destination(session, short_url: str):
                             continue
                         chunks.append(ch)
                         total += len(ch)
-                        if total >= 200 * 1024:
+                        if total >= 160 * 1024:
                             break
                     raw = b"".join(chunks).decode(resp.encoding or "utf-8", errors="ignore")
                     soup = BeautifulSoup(raw, "html.parser")
                     title_txt = soup.title.string.strip() if soup.title and soup.title.string else ""
-                    body_txt = soup.get_text(" ", strip=True)[:5000]
-                    t_strong, t_ctx = find_gambling_terms(title_txt)
+                    body_txt = soup.get_text(" ", strip=True)[:4000]
+                    t_strong, _ = find_gambling_terms(title_txt)
                     b_strong, b_ctx = find_gambling_terms(body_txt)
                     if t_strong or len(set(b_strong)) >= 2 or (b_strong and b_ctx):
-                        terms = list(dict.fromkeys(t_strong + b_strong + t_ctx + b_ctx))
-                        result["is_suspicious"] = True
+                        terms = list(dict.fromkeys(t_strong + b_strong + b_ctx))
+                        result["is_gambling"] = True
                         result["reason"] = (
-                            f"ปลายทางเป็นเว็บพนัน ({final_url}) พบคำ: {', '.join(terms[:5])}"
+                            f"ปลายทางเปิดไปหน้าเว็บพนัน ({final_url}) พบคำ: {', '.join(terms[:5])}"
                         )
     except Exception:
         pass
 
-    with SHORTLINK_LOCK:
-        SHORTLINK_CACHE[short_url] = result
+    with EXTERNAL_CACHE_LOCK:
+        EXTERNAL_DEST_CACHE[ext_url] = result
     return result
 
 
-def classify_link_element(a_tag):
-    """แยกแยะว่าลิงก์นี้เป็น แบนเนอร์/รูปภาพกดได้, ปุ่ม/ลิงก์ข้อความ หรือซ่อนอยู่"""
-    has_img = a_tag.find("img") is not None
-    txt = re.sub(r"\s+", " ", a_tag.get_text(" ", strip=True))
+def classify_button_or_link(el):
+    cls_str = " ".join(el.get("class") or []).lower()
+    role_str = (el.get("role") or "").lower()
+    has_img = el.find("img") is not None
+    txt = re.sub(r"\s+", " ", el.get_text(" ", strip=True))
     img_alt = ""
     if has_img:
-        img_el = a_tag.find("img")
+        img_el = el.find("img")
         img_alt = re.sub(r"\s+", " ", (img_el.get("alt") or img_el.get("title") or "").strip())
 
-    label = txt or img_alt or "(แบนเนอร์/รูปภาพไม่มีข้อความ)"
-    if has_img and txt:
-        link_type = "แบนเนอร์/รูปภาพพร้อมข้อความ (คลิกไปปลายทางได้)"
+    label = txt or img_alt or "(ปุ่ม/แบนเนอร์ไม่มีข้อความ)"
+    is_btn = ("btn" in cls_str) or ("button" in cls_str) or (role_str == "button") or (el.name == "button")
+
+    if has_img and is_btn:
+        kind = "ปุ่มแบนเนอร์กดย้ายหน้า"
     elif has_img:
-        link_type = "แบนเนอร์/รูปภาพลิงก์ (คลิกไปปลายทางได้)"
+        kind = "แบนเนอร์/รูปภาพกดย้ายหน้า"
+    elif is_btn:
+        kind = "ปุ่มกดย้ายหน้า"
     else:
-        link_type = "ลิงก์ข้อความ/ปุ่ม (คลิกไปปลายทางได้)"
+        kind = "ลิงก์กดย้ายหน้า"
+    return kind, label
 
-    return link_type, label
 
-
-def locate_tag_details(tag, html_text: str, raw_needle: str = ""):
+def analyze_element_visibility(tag, html_text: str, raw_needle: str = ""):
+    """
+    แยกว่าจุดที่พบเป็น:
+    - CRITICAL (อันตรายร้ายแรง): คนทั่วไปดูเว็บเจอ / กดเข้าถึงได้จากหน้าเว็บ
+    - BACKEND_ONLY (พบเว็บพนัน-ไม่อันตราย): ซ่อนอยู่ในโค้ดหลังบ้านเท่านั้น ตาเปล่ามองไม่เห็นและกดไม่ได้
+    """
     if tag is None:
         return {
-            "zone": "ส่วนหัวโค้ดหน้าเว็บ (<head> / Meta)",
-            "visibility": "อยู่ในโค้ดส่วนหัว (มองไม่เห็นบนหน้าเว็บ)",
-            "visibility_level": "hidden",
+            "alert_tier": "BACKEND_ONLY",
+            "tier_label": "พบเว็บพนัน-ไม่อันตราย (มีเฉพาะหลังบ้าน/ในโค้ด)",
+            "zone": "โค้ดหลังบ้าน / <head>",
+            "visibility": "อยู่ในโค้ดหลังบ้านเท่านั้น หน้าเว็บปกติไม่แสดง",
             "dom_path": "html > head",
             "line_no": None,
-            "html_snippet": "",
-            "ctrl_f_hint": "กด Ctrl+U แล้วกด Ctrl+F ค้นหาคำที่พบ",
+            "ctrl_f_hint": "กด Ctrl+U (ดูโค้ด) แล้วกด Ctrl+F ค้นหาคำที่พบ",
         }
 
     zone = "เนื้อหากลางหน้าเว็บ (Main Content)"
-    visibility = "แสดงบนหน้าเว็บปกติ (มองเห็นด้วยตาเปล่า)"
-    visibility_level = "visible"
+    is_backend_hidden = False
+    hidden_reason = ""
+    is_in_nav_dropdown = False
 
     ancestors = [tag] + list(tag.parents)
     for anc in ancestors:
@@ -528,31 +500,30 @@ def locate_tag_details(tag, html_text: str, raw_needle: str = ""):
         ident = f"{cls_str} {id_str}"
         style_val = anc.get("style") or ""
 
-        if DECEPTIVE_HIDDEN_CSS_REGEX.search(style_val):
-            visibility = "แอบซ่อนตาเปล่าไม่เห็น (ใช้ CSS อำพราง)"
-            visibility_level = "hidden"
-        elif (
-            COLLAPSED_CSS_REGEX.search(style_val)
-            or anc.has_attr("hidden")
-            or any(k in cls_str for k in ("d-none", "dropdown-menu", "sub-menu", "submenu", "collapse", "modal"))
-        ):
-            if visibility_level == "visible":
-                visibility = "ซ่อนอยู่ในเมนูพับ/กล่องพับ (ต้องกางเมนูหรือเลื่อนดู)"
-                visibility_level = "dropdown"
+        if name in ("head", "script", "style", "noscript", "template", "meta"):
+            is_backend_hidden = True
+            hidden_reason = f"อยู่ในแท็กโค้ดหลังบ้าน (<{name}>)"
+        elif anc.has_attr("hidden") or (anc.get("aria-hidden") or "").lower() == "true":
+            is_backend_hidden = True
+            hidden_reason = "ถูกสั่งซ่อนด้วยแอตทริบิวต์ hidden ในโค้ด"
+        elif INLINE_HIDDEN_CSS_REGEX.search(style_val):
+            is_backend_hidden = True
+            hidden_reason = "ถูกซ่อนด้วย CSS ในโค้ด (ตาเปล่าไม่เห็นและกดไม่ได้)"
+        elif any(k in cls_str.split() for k in ("d-none", "hidden", "sr-only", "visually-hidden")):
+            is_backend_hidden = True
+            hidden_reason = f"ถูกซ่อนด้วยคลาส CSS ({cls_str[:35]})"
 
-        if name in ("head", "title", "meta"):
-            zone = "ส่วนหัวโค้ดหน้าเว็บ (<head> / Meta)"
-            visibility = "อยู่ในโค้ดส่วนหัว (มองไม่เห็นบนหน้าเว็บ)"
-            visibility_level = "hidden"
-            break
+        if any(k in cls_str for k in ("dropdown-menu", "sub-menu", "submenu")):
+            is_in_nav_dropdown = True
+
         if name in ("header", "nav") or any(
             k in ident for k in ("header", "navbar", "main-menu", "top-menu", "navigation", "topbar", "menubar")
         ):
-            zone = "ส่วนหัวเว็บ / แถบเมนูนำทาง (Header / Menu)"
+            zone = "ส่วนหัวเว็บ / แถบเมนูนำทาง"
         elif name == "footer" or any(k in ident for k in ("footer", "copyright", "bottom-bar")):
             zone = "ส่วนท้ายเว็บไซต์ (Footer)"
         elif name == "aside" or any(k in ident for k in ("sidebar", "side-menu", "widget")):
-            zone = "แถบเมนูด้านข้าง (Sidebar)"
+            zone = "แถบด้านข้าง (Sidebar)"
 
     path_parts = []
     for anc in reversed(ancestors[:5]):
@@ -567,21 +538,10 @@ def locate_tag_details(tag, html_text: str, raw_needle: str = ""):
         elif el_cls:
             part += "." + ".".join(el_cls)
         path_parts.append(part)
-    dom_path = " > ".join(path_parts) if path_parts else getattr(tag, "name", "html")
+    dom_path = " > ".join(path_parts)
 
     line_no = None
-    search_candidates = []
-    if raw_needle:
-        search_candidates.append(raw_needle)
-    if getattr(tag, "get", None) and tag.get("href"):
-        search_candidates.append(tag.get("href"))
-    if getattr(tag, "get", None) and tag.get("src"):
-        search_candidates.append(tag.get("src"))
-    tag_text = re.sub(r"\s+", " ", tag.get_text(" ", strip=True))
-    if len(tag_text) >= 4:
-        search_candidates.append(tag_text[:45])
-
-    for needle in search_candidates:
+    for needle in [raw_needle, tag.get("href") if hasattr(tag, "get") else ""]:
         if not needle:
             continue
         pos = html_text.find(needle)
@@ -591,39 +551,48 @@ def locate_tag_details(tag, html_text: str, raw_needle: str = ""):
             line_no = html_text[:pos].count("\n") + 1
             break
 
-    raw_tag_str = re.sub(r"\s+", " ", str(tag)).strip()
-    html_snippet = raw_tag_str[:220] + ("..." if len(raw_tag_str) > 220 else "")
+    tag_text = re.sub(r"\s+", " ", tag.get_text(" ", strip=True))
 
-    if visibility_level == "visible" and tag_text:
-        ctrl_f_hint = f'เปิดหน้าเว็บแล้วกด Ctrl+F พิมพ์คำว่า "{tag_text[:45]}"'
-    elif visibility_level == "dropdown":
-        target_kw = tag_text[:40] or (raw_needle[:45] if raw_needle else "")
-        ctrl_f_hint = f'เปิดเมนูย่อย หรือกด Ctrl+U แล้วกด Ctrl+F ค้นหา "{target_kw}"'
-    else:
+    if is_backend_hidden:
         target_kw = (raw_needle[:45] if raw_needle else "") or tag_text[:40]
-        ctrl_f_hint = f'ตาเปล่าไม่เห็นบนหน้าเว็บ — กด Ctrl+U แล้วกด Ctrl+F ค้นหา "{target_kw}"'
+        return {
+            "alert_tier": "BACKEND_ONLY",
+            "tier_label": "พบเว็บพนัน-ไม่อันตราย (มีเฉพาะหลังบ้าน/ในโค้ด)",
+            "zone": zone,
+            "visibility": f"มีเฉพาะในโค้ดหลังบ้าน ({hidden_reason}) — คนเข้าเว็บมองไม่เห็น",
+            "dom_path": dom_path,
+            "line_no": line_no,
+            "ctrl_f_hint": f'หน้าเว็บปกติมองไม่เห็น — หากต้องการลบให้กด Ctrl+U แล้วกด Ctrl+F ค้นหา "{target_kw}"',
+        }
 
+    vis_desc = (
+        "อยู่ในเมนูย่อยด้านบน (คนเข้าเว็บเอาเมาส์ชี้เมนูก็เห็นและกดได้)"
+        if is_in_nav_dropdown
+        else "แสดงอยู่บนหน้าเว็บปกติ (คนเข้าเว็บเห็นและกดเข้าไปได้ทันที)"
+    )
+    hint = (
+        f'เปิดหน้าเว็บแล้วกด Ctrl+F ค้นหา "{tag_text[:45]}"'
+        if tag_text
+        else f'เปิดหน้าเว็บแล้วกด Ctrl+U ค้นหา "{raw_needle[:45]}" เพื่อดูตำแหน่งแบนเนอร์/ปุ่ม'
+    )
     return {
+        "alert_tier": "CRITICAL",
+        "tier_label": "อันตรายร้ายแรง (เข้าถึงได้ / คนดูเว็บเจอ)",
         "zone": zone,
-        "visibility": visibility,
-        "visibility_level": visibility_level,
+        "visibility": vis_desc,
         "dom_path": dom_path,
         "line_no": line_no,
-        "html_snippet": html_snippet,
-        "ctrl_f_hint": ctrl_f_hint,
+        "ctrl_f_hint": hint,
     }
 
 
 def make_finding(
-    severity: str,
-    priority: int,
     category: str,
     page_url: str,
     page_title: str,
     parent_url: str,
     parent_title: str,
     matched_detail: str,
-    evidence_snippet: str,
     action_tip: str,
     loc: dict,
     link_kind: str = "",
@@ -631,34 +600,34 @@ def make_finding(
     target_link: str = "",
     dedup_signature: str = "",
 ):
+    is_critical = loc.get("alert_tier") == "CRITICAL"
     return {
-        "severity": severity,
-        "priority": priority,
+        "alert_tier": loc.get("alert_tier", "CRITICAL"),
+        "tier_label": loc.get("tier_label", "อันตรายร้ายแรง (เข้าถึงได้ / คนดูเว็บเจอ)"),
+        "priority": 1 if is_critical else 2,
         "category": category,
         "page_url": page_url,
         "page_title": page_title,
         "parent_url": parent_url,
         "parent_title": parent_title,
         "matched_detail": matched_detail,
-        "evidence_snippet": evidence_snippet,
         "action_tip": action_tip,
         "zone": loc.get("zone", "ไม่ระบุโซน"),
         "visibility": loc.get("visibility", "ไม่ระบุ"),
-        "visibility_level": loc.get("visibility_level", "visible"),
         "dom_path": loc.get("dom_path", ""),
         "line_no": loc.get("line_no"),
-        "html_snippet": loc.get("html_snippet", ""),
         "ctrl_f_hint": loc.get("ctrl_f_hint", ""),
         "link_kind": link_kind,
         "anchor_text": anchor_text,
         "target_link": target_link,
-        "dedup_signature": dedup_signature or f"{category}|{matched_detail}|{target_link}",
+        "dedup_signature": dedup_signature or f"{loc.get('alert_tier')}|{category}|{target_link}|{anchor_text}",
         "repeat_count": 1,
         "sample_pages": [page_url],
     }
 
 
 def inspect_single_page(session, page_info: dict):
+    """ตรวจเฉพาะหน้าของกรมอนามัยหลัก โดยเน้นตรวจทุกปุ่มกด/แบนเนอร์/ลิงก์ย้ายหน้าว่าปลายทางมีเว็บพนันหรือไม่"""
     url = page_info["url"]
     depth = page_info.get("depth", 0)
     parent_url = page_info.get("parent_url", "")
@@ -681,39 +650,50 @@ def inspect_single_page(session, page_info: dict):
                 final_url = resp.url
                 content_type = (resp.headers.get("Content-Type") or "").lower()
 
-                if not is_anamai_url(final_url):
-                    loc = {
-                        "zone": "การเปลี่ยนเส้นทางหน้าเว็บ (HTTP Redirect)",
-                        "visibility": "เปิดหน้าเว็บนี้แล้วเด้งไปเว็บอื่นทันที",
-                        "visibility_level": "visible",
-                        "dom_path": f"HTTP {status} Redirect",
-                        "line_no": None,
-                        "html_snippet": f"{url} -> {final_url}",
-                        "ctrl_f_hint": "เปิดลิงก์ URL ที่พบปัญหา จะเห็นแถบที่อยู่เปลี่ยนไปเว็บอื่นทันที",
-                    }
+                # กรณีกดลิงก์เข้ามาแล้วเด้งออกนอกกรมอนามัยหลัก
+                if not is_anamai_main_url(final_url):
+                    final_host = (urlparse(final_url).hostname or "").lower()
+                    u_strong, _ = find_gambling_terms(unquote(final_url))
+                    if has_high_risk_tld(final_host) or u_strong:
+                        loc = {
+                            "alert_tier": "CRITICAL",
+                            "tier_label": "อันตรายร้ายแรง (เข้าถึงได้ / คนดูเว็บเจอ)",
+                            "zone": "การเปลี่ยนเส้นทางเมื่อกดลิงก์ (Redirect)",
+                            "visibility": "กดเข้าหน้านี้แล้วเด้งพาคนดูไปเว็บพนันทันที",
+                            "dom_path": f"HTTP {status} -> {final_host}",
+                            "line_no": None,
+                            "ctrl_f_hint": "กดเปิดลิงก์ URL ที่พบปัญหา จะเห็นหน้าเว็บเด้งออกไปเว็บพนันทันที",
+                        }
+                        return {
+                            "ok": False,
+                            "status": status,
+                            "title": url,
+                            "final_url": final_url,
+                            "discovered_links": [],
+                            "findings": [
+                                make_finding(
+                                    category="ปุ่ม/ลิงก์ย้ายหน้าเด้งไปเว็บพนันโดยตรง",
+                                    page_url=url,
+                                    page_title=f"ลิงก์ต้นทาง: {url}",
+                                    parent_url=parent_url,
+                                    parent_title=parent_title,
+                                    matched_detail=f"ปลายทางเด้งไปที่: {final_url}",
+                                    action_tip="อันตรายร้ายแรง! คนกดลิงก์นี้จะถูกพาไปเว็บพนันทันที แจ้งไอทีแก้ไขด่วน",
+                                    loc=loc,
+                                    link_kind="ลิงก์เปลี่ยนเส้นทางอัตโนมัติ",
+                                    anchor_text=url,
+                                    target_link=final_url,
+                                )
+                            ],
+                        }
+                    # ถ้าเป็นโดเมนย่อยของกรมย่อยหรือเว็บอื่นที่ไม่ใช่เว็บพนัน ให้ข้ามไม่เสียเวลาตามต่อ
                     return {
-                        "ok": False,
+                        "ok": True,
                         "status": status,
                         "title": url,
                         "final_url": final_url,
                         "discovered_links": [],
-                        "findings": [
-                            make_finding(
-                                severity="CRITICAL",
-                                priority=1,
-                                category="ลิงก์หน้าเว็บเด้งออกนอกเว็บกรมอนามัย (Redirect)",
-                                page_url=url,
-                                page_title=f"ลิงก์ต้นทาง: {url}",
-                                parent_url=parent_url,
-                                parent_title=parent_title,
-                                matched_detail=f"ดีดปลายทางไปยัง: {final_url}",
-                                evidence_snippet=f"HTTP {status} -> {final_url}",
-                                action_tip="ลิงก์หน้านี้ถูกเปลี่ยนเส้นทางไปเว็บภายนอก แจ้งฝ่ายไอทีแก้ไขด่วน",
-                                loc=loc,
-                                link_kind="ลิงก์เปลี่ยนเส้นทางอัตโนมัติ",
-                                target_link=final_url,
-                            )
-                        ],
+                        "findings": [],
                     }
 
                 if status >= 400:
@@ -752,15 +732,28 @@ def inspect_single_page(session, page_info: dict):
             soup = BeautifulSoup(html_text, "html.parser")
             page_title = extract_page_title(soup, url)
             findings = []
-
-            # ตรวจลิงก์และแบนเนอร์ที่เชื่อมไปเว็บพนันในหน้านี้
             discovered_links = []
             seen_hrefs = set()
 
-            for a in soup.find_all("a", href=True):
-                raw_href = (a.get("href") or "").strip()
+            # รวบรวมปุ่มกด / แบนเนอร์ / ลิงก์ย้ายหน้าทั้งหมดในหน้า
+            clickable_elements = soup.find_all("a", href=True) + soup.find_all("button") + soup.find_all("area", href=True)
+
+            for el in clickable_elements:
+                if el.name in ("a", "area"):
+                    raw_href = (el.get("href") or "").strip()
+                else:
+                    raw_href = (
+                        el.get("data-href")
+                        or el.get("data-url")
+                        or el.get("onclick")
+                        or ""
+                    ).strip()
+                    m_url = re.search(r"https?://[^\s'\"<>()]+", raw_href)
+                    raw_href = m_url.group(0) if m_url else ""
+
                 if not raw_href or raw_href.startswith(("#", "javascript:", "mailto:", "tel:")):
                     continue
+
                 full_href = normalize_url(urljoin(final_url, raw_href))
                 parsed = urlparse(full_href)
                 if parsed.scheme not in ("http", "https") or not parsed.hostname:
@@ -768,7 +761,8 @@ def inspect_single_page(session, page_info: dict):
 
                 host = parsed.hostname.lower()
 
-                if is_anamai_url(full_href):
+                # ตราบใดที่ยังเป็นกรมอนามัยหลัก (www.anamai.moph.go.th) เก็บเข้าคิวตามดูให้หมด ไม่ไปกรมย่อย
+                if is_anamai_main_url(full_href):
                     if (
                         depth < MAX_CRAWL_DEPTH
                         and full_href not in seen_hrefs
@@ -784,59 +778,66 @@ def inspect_single_page(session, page_info: dict):
                             }
                         )
 
-                link_kind, link_label = classify_link_element(a)
-                img_el = a.find("img")
+                link_kind, link_label = classify_button_or_link(el)
+                img_el = el.find("img")
                 img_src = urljoin(final_url, (img_el.get("src") or "").strip()) if img_el else ""
 
                 check_blob = f"{link_label} {unquote(full_href)} {unquote(img_src)}"
                 a_strong, a_ctx = find_gambling_terms(check_blob)
 
-                shortlink_suspect_reason = ""
+                ext_dest_reason = ""
                 resolved_dest = full_href
-                if is_shortener_domain(host):
-                    chk = inspect_shortlink_destination(session, full_href)
-                    resolved_dest = chk["final_url"]
-                    if chk["is_suspicious"]:
-                        shortlink_suspect_reason = chk["reason"]
 
-                is_gambling_link = (
+                # ถ้าปุ่ม/ลิงก์ชี้ไปลิงก์ย่อหรือเว็บภายนอกที่ไม่ใช่เว็บราชการ/โซเชียลมาตรฐาน -> ตามเช็กปลายทาง
+                if not is_anamai_main_url(full_href) and not is_binary_asset_url(full_href):
+                    if is_shortener_domain(host) or (not is_safe_domain(host) and not has_high_risk_tld(host) and not a_strong):
+                        chk = inspect_external_destination(session, full_href)
+                        resolved_dest = chk["final_url"]
+                        if chk["is_gambling"]:
+                            ext_dest_reason = chk["reason"]
+
+                is_gambling_target = (
                     bool(a_strong)
                     or len(a_ctx) >= 2
                     or has_high_risk_tld(host)
-                    or bool(shortlink_suspect_reason)
+                    or bool(ext_dest_reason)
                 )
 
-                if is_gambling_link:
-                    loc = locate_tag_details(a, html_text, raw_needle=raw_href)
+                if is_gambling_target:
+                    loc = analyze_element_visibility(el, html_text, raw_needle=raw_href)
                     reasons = []
                     if a_strong or a_ctx:
-                        reasons.append(f"คำค้นบนลิงก์/แบนเนอร์: {', '.join(list(dict.fromkeys(a_strong + a_ctx))[:5])}")
+                        reasons.append(f"คำค้นบนปุ่ม/ลิงก์: {', '.join(list(dict.fromkeys(a_strong + a_ctx))[:5])}")
                     if has_high_risk_tld(host):
                         reasons.append(f"โดเมนความเสี่ยงสูง ({host})")
-                    if shortlink_suspect_reason:
-                        reasons.append(shortlink_suspect_reason)
+                    if ext_dest_reason:
+                        reasons.append(ext_dest_reason)
+
+                    is_crit = loc["alert_tier"] == "CRITICAL"
+                    action_msg = (
+                        "อันตรายร้ายแรง! ปุ่ม/ลิงก์นี้แสดงบนหน้าเว็บและกดไปเว็บพนันได้ ให้ลบออกทันที"
+                        if is_crit
+                        else "พบในโค้ดหลังบ้านเท่านั้น (หน้าเว็บปกติมองไม่เห็น) แจ้งฝ่ายไอทีลบโค้ดแฝงตามรอบงาน"
+                    )
 
                     findings.append(
                         make_finding(
-                            severity="CRITICAL",
-                            priority=1,
-                            category="พบลิงก์/แบนเนอร์เชื่อมไปเว็บพนัน",
+                            category="ปุ่ม/ลิงก์ย้ายหน้าชี้ไปยังเว็บพนัน",
                             page_url=final_url,
                             page_title=page_title,
                             parent_url=parent_url,
                             parent_title=parent_title,
                             matched_detail=" | ".join(reasons),
-                            evidence_snippet=f'{link_kind}: "{link_label}" -> {resolved_dest}',
-                            action_tip="ตรวจสอบจุดที่พบในหน้านี้และลบลิงก์/แบนเนอร์ที่ชี้ไปเว็บพนันออกทันที",
+                            action_tip=action_msg,
                             loc=loc,
                             link_kind=link_kind,
                             anchor_text=link_label,
                             target_link=resolved_dest,
-                            dedup_signature=f"link|{loc['zone']}|{full_href}|{link_label}",
+                            dedup_signature=f"{loc['alert_tier']}|link|{loc['zone']}|{resolved_dest}|{link_label}",
                         )
                     )
 
-            # ตรวจ Iframe / Embed ที่ฝังหน้าเว็บพนันจากภายนอก
+            # ตรวจ Iframe / Embed ที่ฝังหน้าเว็บพนัน
             for el in soup.find_all(["iframe", "embed", "object"]):
                 src = (el.get("src") or el.get("data") or "").strip()
                 if src:
@@ -844,24 +845,21 @@ def inspect_single_page(session, page_info: dict):
                     src_host = (urlparse(full_src).hostname or "").lower()
                     s_strong, _ = find_gambling_terms(unquote(full_src))
                     if has_high_risk_tld(src_host) or s_strong:
-                        loc = locate_tag_details(el, html_text, raw_needle=src)
+                        loc = analyze_element_visibility(el, html_text, raw_needle=src)
                         findings.append(
                             make_finding(
-                                severity="CRITICAL",
-                                priority=1,
-                                category=f"พบกล่องฝัง ({el.name.upper()}) เชื่อมไปเว็บพนัน",
+                                category=f"กล่องฝัง ({el.name.upper()}) เชื่อมไปเว็บพนัน",
                                 page_url=final_url,
                                 page_title=page_title,
                                 parent_url=parent_url,
                                 parent_title=parent_title,
-                                matched_detail=f"ฝังลิงก์ปลายทาง: {full_src}",
-                                evidence_snippet=full_src[:200],
-                                action_tip="แจ้งฝ่ายไอทีลบกล่องฝังที่ชี้ไปเว็บภายนอกนี้ออกทันที",
+                                matched_detail=f"ปลายทางที่ฝัง: {full_src}",
+                                action_tip="ตรวจสอบและลบโค้ดกล่องฝังที่เชื่อมไปเว็บพนันออก",
                                 loc=loc,
                                 link_kind=f"กล่องฝังหน้าเว็บ (<{el.name}>)",
                                 anchor_text=el.name.upper(),
                                 target_link=full_src,
-                                dedup_signature=f"embed|{el.name}|{full_src}",
+                                dedup_signature=f"{loc['alert_tier']}|embed|{full_src}",
                             )
                         )
                         break
@@ -877,7 +875,7 @@ def inspect_single_page(session, page_info: dict):
 
         except Exception:
             if attempt == 0:
-                time.sleep(1.5)
+                time.sleep(1.0)
                 continue
             return {
                 "ok": False,
@@ -890,102 +888,54 @@ def inspect_single_page(session, page_info: dict):
 
 
 def check_cloaking_and_redirect(url: str):
-    personas = [
-        ("ผู้เข้าชมจาก Google (มือถือ)", MOBILE_GOOGLE_REF_HEADERS),
-        ("บอทค้นหา (Googlebot)", GOOGLEBOT_HEADERS),
-    ]
+    """เช็กว่าเมื่อคนกดมาจาก Google บนมือถือ หน้าเว็บเด้งพาไปเว็บอื่นหรือไม่ (ถ้าเด้ง = อันตรายร้ายแรง)"""
     findings = []
-
-    for persona_name, headers in personas:
-        try:
-            with requests.get(
-                url,
-                headers=headers,
-                timeout=REQUEST_TIMEOUT,
-                allow_redirects=True,
-                stream=True,
-            ) as resp:
-                final_url = resp.url
-                if not is_anamai_url(final_url):
+    try:
+        with requests.get(
+            url,
+            headers=MOBILE_GOOGLE_REF_HEADERS,
+            timeout=REQUEST_TIMEOUT,
+            allow_redirects=True,
+            stream=True,
+        ) as resp:
+            final_url = resp.url
+            if not is_anamai_main_url(final_url):
+                final_host = (urlparse(final_url).hostname or "").lower()
+                u_strong, _ = find_gambling_terms(unquote(final_url))
+                if has_high_risk_tld(final_host) or u_strong or not is_safe_domain(final_host):
                     loc = {
-                        "zone": "การเปลี่ยนหน้าอัตโนมัติ (Cloaking Redirect)",
-                        "visibility": f"เด้งไปเว็บอื่นเฉพาะตอนเข้าผ่าน {persona_name}",
-                        "visibility_level": "visible",
-                        "dom_path": "Server-side Redirect",
+                        "alert_tier": "CRITICAL",
+                        "tier_label": "อันตรายร้ายแรง (เข้าถึงได้ / คนดูเว็บเจอ)",
+                        "zone": "การย้ายหน้าอัตโนมัติเมื่อเข้าจาก Google (มือถือ)",
+                        "visibility": "คนค้นหาจาก Google บนมือถือแล้วกดเข้ามาจะถูกเด้งไปเว็บอื่นทันที",
+                        "dom_path": "Mobile Google Redirect",
                         "line_no": None,
-                        "html_snippet": f"{url} -> {final_url}",
-                        "ctrl_f_hint": "ลองเปิดลิงก์ผ่านมือถือหรือค้นหาจาก Google เพื่อดูการเด้งไปยังปลายทาง",
+                        "ctrl_f_hint": "ลองค้นหาชื่อหน้านี้ใน Google ผ่านมือถือแล้วกดเข้า จะเห็นการเด้งออกไปเว็บอื่น",
                     }
                     findings.append(
                         make_finding(
-                            severity="CRITICAL",
-                            priority=1,
-                            category="ลิงก์หน้าเว็บเด้งไปเว็บอื่นเมื่อเข้าจาก Google",
+                            category="หน้าเว็บเด้งไปเว็บอื่นเมื่อเข้าจาก Google",
                             page_url=url,
-                            page_title=f"ทดสอบผ่าน {persona_name}",
+                            page_title=f"ทดสอบเข้าจาก Google: {url}",
                             parent_url=TARGET_ROOT_URL,
                             parent_title="ตรวจการเด้งไปเว็บอื่น",
-                            matched_detail=f"เมื่อเข้าผ่าน {persona_name} ถูกดีดไปยัง: {final_url}",
-                            evidence_snippet=f"{url} ---> {final_url}",
-                            action_tip="แจ้งฝ่ายไอทีตรวจสอบกฎการเปลี่ยนเส้นทาง (Redirect) บนเซิร์ฟเวอร์ด่วน",
+                            matched_detail=f"ดีดปลายทางไปยัง: {final_url}",
+                            action_tip="อันตรายร้ายแรง! คนทั่วไปที่กดมาจาก Google ถูกพาไปเว็บอื่น แจ้งไอทีแก้ไขด่วน",
                             loc=loc,
-                            link_kind="ลิงก์เด้งไปปลายทาง",
+                            link_kind="ลิงก์เด้งอัตโนมัติ (Mobile/Google)",
                             target_link=final_url,
-                            dedup_signature=f"cloak_redir|{url}|{final_url}",
+                            dedup_signature=f"CRITICAL|cloak_redir|{url}|{final_url}",
                         )
                     )
-                    break
-
-                chunks = []
-                total_read = 0
-                for ch in resp.iter_content(chunk_size=32768):
-                    if not ch:
-                        continue
-                    chunks.append(ch)
-                    total_read += len(ch)
-                    if total_read >= 512 * 1024:
-                        break
-                html_text = b"".join(chunks).decode(resp.encoding or "utf-8", errors="replace")
-
-                soup = BeautifulSoup(html_text, "html.parser")
-                for meta in soup.find_all("meta", attrs={"http-equiv": re.compile(r"^refresh$", re.I)}):
-                    content = meta.get("content") or ""
-                    m = re.search(r"url\s*=\s*['\"]?([^'\";\s]+)", content, re.I)
-                    if m:
-                        redir_target = urljoin(final_url, m.group(1))
-                        if not is_anamai_url(redir_target):
-                            loc = locate_tag_details(meta, html_text, raw_needle=content[:40])
-                            findings.append(
-                                make_finding(
-                                    severity="CRITICAL",
-                                    priority=1,
-                                    category="พบคำสั่งเปลี่ยนหน้า (Meta Refresh) ชี้ไปเว็บภายนอก",
-                                    page_url=url,
-                                    page_title=extract_page_title(soup, url),
-                                    parent_url=TARGET_ROOT_URL,
-                                    parent_title="ตรวจการเด้งไปเว็บอื่น",
-                                    matched_detail=f"ผ่าน {persona_name} สั่งเปลี่ยนหน้าไป: {redir_target}",
-                                    evidence_snippet=content[:180],
-                                    action_tip="แจ้งผู้ดูแลระบบลบแท็ก meta refresh ออกจากหน้านี้",
-                                    loc=loc,
-                                    link_kind="ลิงก์เปลี่ยนหน้าอัตโนมัติ",
-                                    target_link=redir_target,
-                                    dedup_signature=f"meta_refresh|{url}|{redir_target}",
-                                )
-                            )
-                            break
-        except Exception:
-            continue
-
+    except Exception:
+        pass
     return findings
 
 
-def check_sitemap_and_robots(session):
+def check_sitemap_backend(session):
+    """ตรวจไฟล์ sitemap.xml หลังบ้านว่ามีลิงก์เว็บพนันแอบแทรกอยู่หรือไม่ (ถือเป็นแบบหลังบ้าน/ไม่อันตรายต่อหน้าเว็บ)"""
     findings = []
-    parsed_root = urlparse(TARGET_ROOT_URL)
-    origin = f"{parsed_root.scheme}://{parsed_root.netloc}"
-    target = origin + "/sitemap.xml"
-
+    target = "https://www.anamai.moph.go.th/sitemap.xml"
     try:
         resp = session.get(target, timeout=REQUEST_TIMEOUT, allow_redirects=True)
         if resp.status_code == 200 and "<loc>" in resp.text.lower():
@@ -994,103 +944,38 @@ def check_sitemap_and_robots(session):
             for loc_el in root_xml.iter():
                 if loc_el.tag.lower().endswith("loc") and loc_el.text:
                     loc_url = loc_el.text.strip()
-                    if not is_anamai_url(loc_url):
+                    if not is_anamai_main_url(loc_url):
                         u_host = (urlparse(loc_url).hostname or "").lower()
                         u_strong, _ = find_gambling_terms(unquote(loc_url))
                         if has_high_risk_tld(u_host) or u_strong:
                             bad_locs.append(loc_url)
             if bad_locs:
                 loc = {
-                    "zone": "ไฟล์แผนผังเว็บไซต์ (/sitemap.xml)",
-                    "visibility": "อยู่ในไฟล์ sitemap.xml",
-                    "visibility_level": "hidden",
+                    "alert_tier": "BACKEND_ONLY",
+                    "tier_label": "พบเว็บพนัน-ไม่อันตราย (มีเฉพาะหลังบ้าน/ในโค้ด)",
+                    "zone": "ไฟล์ระบบหลังบ้าน (/sitemap.xml)",
+                    "visibility": "อยู่ในไฟล์ sitemap.xml เท่านั้น คนเข้าหน้าเว็บปกติไม่เห็น",
                     "dom_path": "sitemap.xml > url > loc",
                     "line_no": None,
-                    "html_snippet": bad_locs[0][:200],
                     "ctrl_f_hint": f'เปิด {target} แล้วกด Ctrl+F ค้นหา "{bad_locs[0][:40]}"',
                 }
                 findings.append(
                     make_finding(
-                        severity="CRITICAL",
-                        priority=1,
-                        category="พบลิงก์เว็บพนันแทรกใน sitemap.xml",
+                        category="พบลิงก์เว็บพนันแทรกในไฟล์ sitemap.xml",
                         page_url=target,
-                        page_title="แผนผังเว็บไซต์ (sitemap.xml)",
+                        page_title="ไฟล์แผนผังเว็บไซต์ (sitemap.xml)",
                         parent_url=TARGET_ROOT_URL,
-                        parent_title="ตรวจแผนผังลิงก์",
-                        matched_detail=f"พบลิงก์ปลายทางต้องสงสัย {len(bad_locs)} รายการ",
-                        evidence_snippet=" | ".join(bad_locs[:3])[:200],
-                        action_tip="แจ้งฝ่ายไอทีตรวจสอบและอัปเดตไฟล์ sitemap.xml ใหม่",
+                        parent_title="ตรวจไฟล์หลังบ้าน",
+                        matched_detail=f"พบลิงก์ต้องสงสัย {len(bad_locs)} รายการ",
+                        action_tip="ไม่อันตรายต่อคนเปิดหน้าเว็บปกติ แจ้งฝ่ายไอทีอัปเดตไฟล์ sitemap.xml ตามรอบงาน",
                         loc=loc,
-                        link_kind="ลิงก์ใน sitemap.xml",
+                        link_kind="ลิงก์ในไฟล์ sitemap.xml",
                         target_link=bad_locs[0],
-                        dedup_signature=f"sitemap|{bad_locs[0]}",
+                        dedup_signature=f"BACKEND_ONLY|sitemap|{bad_locs[0]}",
                     )
                 )
     except Exception:
         pass
-
-    return findings
-
-
-def check_public_search_index(session):
-    findings = []
-    seen_alert_urls = set()
-
-    for query in SEARCH_DORK_QUERIES:
-        rss_url = f"https://www.bing.com/search?q={quote_plus(query)}&format=rss"
-        try:
-            resp = session.get(rss_url, timeout=(6, 12))
-            if resp.status_code != 200 or "<item>" not in resp.text:
-                continue
-            root_xml = ET.fromstring(resp.text.encode("utf-8", errors="ignore"))
-            for item in root_xml.findall(".//item")[:8]:
-                link_el = item.find("link")
-                title_el = item.find("title")
-                desc_el = item.find("description")
-                link_url = (link_el.text or "").strip() if link_el is not None else ""
-                title_txt = (title_el.text or "").strip() if title_el is not None else ""
-                desc_txt = (desc_el.text or "").strip() if desc_el is not None else ""
-
-                if not is_anamai_url(link_url) or link_url in seen_alert_urls:
-                    continue
-
-                combined = f"{title_txt} {desc_txt} {unquote(link_url)}"
-                strong_terms, ctx_terms = find_gambling_terms(combined)
-                if strong_terms or len(ctx_terms) >= 2:
-                    seen_alert_urls.add(link_url)
-                    matched = list(dict.fromkeys(strong_terms + ctx_terms))
-                    loc = {
-                        "zone": "หน้าเว็บย่อยที่ติดผลการค้นหา (Search Index)",
-                        "visibility": "เปิดดูได้จากลิงก์หน้าเว็บที่พบ",
-                        "visibility_level": "visible",
-                        "dom_path": f"Search Query: {query}",
-                        "line_no": None,
-                        "html_snippet": (desc_txt or title_txt)[:200],
-                        "ctrl_f_hint": "กดปุ่ม 'เปิดตรวจสอบหน้าเว็บนี้' เพื่อดูหน้าเว็บที่ติดผลค้นหานี้",
-                    }
-                    findings.append(
-                        make_finding(
-                            severity="CRITICAL",
-                            priority=1,
-                            category="พบหน้าเว็บย่อยติดคำพนันบนผลการค้นหา",
-                            page_url=link_url,
-                            page_title=title_txt[:150] or link_url,
-                            parent_url=TARGET_ROOT_URL,
-                            parent_title=f"ผลค้นหา: {query}",
-                            matched_detail=f"พบคำค้น: {', '.join(matched[:6])}",
-                            evidence_snippet=(desc_txt or title_txt)[:200],
-                            action_tip="เปิดหน้าเว็บนี้ตรวจสอบว่ามีลิงก์หรือแบนเนอร์พนันแฝงอยู่หรือไม่",
-                            loc=loc,
-                            link_kind="หน้าเว็บที่ติดผลค้นหา",
-                            target_link=link_url,
-                            dedup_signature=f"search|{link_url}",
-                        )
-                    )
-            time.sleep(0.4)
-        except Exception:
-            continue
-
     return findings
 
 
@@ -1099,7 +984,7 @@ def group_and_deduplicate_findings(raw_findings: list):
     order = []
 
     for f in raw_findings:
-        sig = f.get("dedup_signature") or f"{f['category']}|{f['page_url']}"
+        sig = f.get("dedup_signature") or f"{f['alert_tier']}|{f['category']}|{f['page_url']}"
         if sig not in grouped:
             grouped[sig] = f
             order.append(sig)
@@ -1111,6 +996,7 @@ def group_and_deduplicate_findings(raw_findings: list):
                     existing["sample_pages"].append(f["page_url"])
 
     result = [grouped[k] for k in order]
+    # เรียง "อันตรายร้ายแรง (CRITICAL)" ขึ้นก่อนเสมอ ตามด้วย "พบเว็บพนัน-ไม่อันตราย (BACKEND_ONLY)"
     result.sort(key=lambda x: (x.get("priority", 2), -x.get("repeat_count", 1)))
     return result
 
@@ -1280,10 +1166,10 @@ def _quantize_clean(img, colors: int = 128):
 
 def generate_security_hud_gif(
     clean_pct: float,
-    all_good: bool,
+    critical_count: int,
+    backend_count: int,
     clean_pages: int,
     total_scanned: int,
-    alert_count: int,
 ):
     if not (HAS_PIL and ENABLE_ANIMATED_HUD_GIF):
         return None
@@ -1292,33 +1178,32 @@ def generate_security_hud_gif(
         S = 2
         OUT_W, OUT_H = int(round(W * 1.28)), int(round(H * 1.28))
 
-        bg_panel = (247, 252, 249) if all_good else (255, 248, 249)
-        border_panel = (198, 231, 215) if all_good else (254, 205, 211)
+        all_good = (critical_count == 0 and backend_count == 0)
+        has_critical = critical_count > 0
+
         white = (255, 255, 255)
         slate_dark = (15, 23, 42)
         slate_muted = (92, 108, 128)
         track_soft = (224, 241, 232)
 
         if all_good:
-            accent = (0, 143, 90)
-            accent_hi = (52, 211, 153)
-            accent_bright = (167, 243, 208)
-            ring_bg = (234, 252, 244)
-            inactive_seg = (226, 241, 233)
-            chip_bg = (230, 247, 239)
-            chip_border = (110, 231, 183)
-            chip_fg = (0, 107, 66)
+            bg_panel, border_panel = (247, 252, 249), (198, 231, 215)
+            accent, accent_hi, accent_bright = (0, 143, 90), (52, 211, 153), (167, 243, 208)
+            ring_bg, inactive_seg = (234, 252, 244), (226, 241, 233)
+            chip_bg, chip_border, chip_fg = (230, 247, 239), (110, 231, 183), (0, 107, 66)
             status_label = "CLEAN & SECURE"
+        elif has_critical:
+            bg_panel, border_panel = (255, 248, 249), (254, 205, 211)
+            accent, accent_hi, accent_bright = (225, 29, 72), (251, 113, 133), (254, 205, 211)
+            ring_bg, inactive_seg = (255, 241, 242), (255, 224, 229)
+            chip_bg, chip_border, chip_fg = (254, 242, 242), (244, 63, 94), (190, 18, 60)
+            status_label = f"{critical_count} CRITICAL FOUND"
         else:
-            accent = (225, 29, 72)
-            accent_hi = (251, 113, 133)
-            accent_bright = (254, 205, 211)
-            ring_bg = (255, 241, 242)
-            inactive_seg = (255, 224, 229)
-            chip_bg = (254, 242, 242)
-            chip_border = (244, 63, 94)
-            chip_fg = (190, 18, 60)
-            status_label = f"{alert_count} LINK(S) FOUND"
+            bg_panel, border_panel = (255, 251, 245), (253, 230, 138)
+            accent, accent_hi, accent_bright = (217, 119, 6), (251, 191, 36), (254, 243, 199)
+            ring_bg, inactive_seg = (255, 251, 235), (254, 243, 199)
+            chip_bg, chip_border, chip_fg = (254, 243, 199), (245, 158, 11), (180, 83, 9)
+            status_label = f"{backend_count} BACKEND ONLY"
 
         total_segments = 24
         target_segments = (
@@ -1415,7 +1300,7 @@ def generate_security_hud_gif(
             top_y = 35 * S
             draw.text(
                 (rx1, top_y),
-                f"GAMBLING LINK SCAN ({clean_pages}/{total_scanned})",
+                f"ANAMAI MAIN LINK SCAN ({clean_pages}/{total_scanned})",
                 fill=slate_dark,
                 font=font_title,
                 anchor="lm",
@@ -1457,7 +1342,7 @@ def generate_security_hud_gif(
             draw.ellipse([rx1 + 3 * S, bot_y - 4 * S, rx1 + 11 * S, bot_y + 4 * S], fill=accent)
             draw.text(
                 (rx1 + 19 * S, bot_y),
-                "OUTBOUND GAMBLING LINK GUARD",
+                "BUTTON & LINK DESTINATION GUARD",
                 fill=slate_muted,
                 font=font_sub,
                 anchor="lm",
@@ -1570,27 +1455,119 @@ def publish_assets_to_github_branch(assets_dict: dict, branch: str = GITHUB_ASSE
         return {}
 
 
+def render_finding_card(idx: int, item: dict):
+    is_crit = item["alert_tier"] == "CRITICAL"
+    card_border = "#fecdd3" if is_crit else "#fde68a"
+    card_left = "#e11d48" if is_crit else "#d97706"
+    badge_bg = "#fef2f2" if is_crit else "#fffbeb"
+    badge_border = "#fecaca" if is_crit else "#fde68a"
+    badge_fg = "#be123c" if is_crit else "#b45309"
+    btn_bg = "#e11d48" if is_crit else "#d97706"
+
+    safe_page_url = html.escape(item["page_url"], quote=True)
+    repeat_badge = ""
+    if item.get("repeat_count", 1) > 1:
+        repeat_badge = f"""
+          <span style="display:inline-block; background:#eff6ff; border:1px solid #bfdbfe; color:#1d4ed8; font-size:11px; font-weight:700; padding:3px 10px; border-radius:999px; margin-left:4px;">
+            พบซ้ำ {item['repeat_count']} หน้า
+          </span>
+        """
+
+    parent_row = ""
+    if item.get("parent_url") and item["parent_url"] != item["page_url"]:
+        parent_row = f"""
+          <div><strong style="color:#007a4d;">คลิกเข้ามาจากหน้า:</strong> {html.escape(item.get("parent_title", ""))}
+          (<a href="{html.escape(item['parent_url'], quote=True)}" target="_blank" style="color:#0284c7;">เปิดหน้าต้นทาง</a>)</div>
+        """
+
+    kind_row = (
+        f'<div><strong style="color:{badge_fg};">ประเภทจุดที่พบ:</strong> {html.escape(item["link_kind"])}</div>'
+        if item.get("link_kind")
+        else ""
+    )
+    anchor_row = (
+        f'<div><strong style="color:#007a4d;">ข้อความบนปุ่ม/ลิงก์:</strong> "{html.escape(item["anchor_text"])}"</div>'
+        if item.get("anchor_text")
+        else ""
+    )
+    target_row = (
+        f'<div style="word-break:break-all;"><strong style="color:{badge_fg};">ปลายทางที่ชี้ไป:</strong> <a href="{html.escape(item["target_link"], quote=True)}" target="_blank" style="color:{badge_fg}; font-weight:700;">{html.escape(item["target_link"])}</a></div>'
+        if item.get("target_link")
+        else ""
+    )
+    line_text = f"บรรทัดที่ ~{item['line_no']} (กด Ctrl+U)" if item.get("line_no") else "ไม่ระบุบรรทัด"
+
+    return f"""
+    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background:#ffffff; border:1px solid {card_border}; border-left:4px solid {card_left}; border-radius:14px; margin-bottom:14px;">
+      <tr>
+        <td style="padding:16px 18px;">
+          <div style="margin-bottom:8px;">
+            <span style="display:inline-block; background:{badge_bg}; border:1px solid {badge_border}; color:{badge_fg}; font-size:11px; font-weight:700; padding:3px 10px; border-radius:999px; margin-right:6px;">
+              &#9679; {html.escape(item["tier_label"])}
+            </span>
+            {repeat_badge}
+          </div>
+
+          <div style="font-size:15px; font-weight:700; color:#0f172a; line-height:1.45; margin-bottom:10px;">
+            {idx}. หน้า: {html.escape(item["page_title"])}
+          </div>
+
+          <div style="background:#f8fafc; border:1px solid #e2e8f0; border-radius:11px; padding:11px 13px; font-size:12.5px; color:#334155; line-height:1.65; margin-bottom:10px;">
+            {kind_row}
+            {anchor_row}
+            {target_row}
+            <div><strong style="color:#007a4d;">โซนและสถานะ:</strong> {html.escape(item["zone"])} &bull; {html.escape(item["visibility"])}</div>
+            {parent_row}
+            <div><strong style="color:#007a4d;">พิกัดโค้ด:</strong> <code style="background:#e6f7ef; color:#065f46; padding:1px 6px; border-radius:5px;">{html.escape(item.get("dom_path", "-"))}</code> &bull; {html.escape(line_text)}</div>
+            <div><strong style="color:{badge_fg};">รายละเอียด:</strong> {html.escape(item["matched_detail"])}</div>
+            <div style="margin-top:4px; font-family:Consolas,'Courier New',monospace; font-size:11px; color:#64748b; word-break:break-all;">
+              <strong style="color:#334155;">URL หน้าที่ตรวจ:</strong> {html.escape(item["page_url"])}
+            </div>
+          </div>
+
+          <div style="background:#fffbeb; border:1px solid #fde68a; border-radius:10px; padding:9px 12px; font-size:12.5px; color:#78350f; line-height:1.55; margin-bottom:12px;">
+            <div><strong>วิธีค้นหาจุดนี้:</strong> {html.escape(item.get("ctrl_f_hint", ""))}</div>
+            <div style="margin-top:3px;"><strong>คำแนะนำ:</strong> {html.escape(item["action_tip"])}</div>
+          </div>
+
+          <div>
+            <a href="{safe_page_url}" target="_blank" style="display:inline-block; background:{btn_bg}; color:#ffffff; text-decoration:none; font-size:13px; font-weight:600; padding:8px 16px; border-radius:9px;">
+              เปิดหน้าเว็บนี้ &#8594;
+            </a>
+          </div>
+        </td>
+      </tr>
+    </table>
+    """
+
+
 def build_email_html(
     date_th: str,
     time_th: str,
     total_scanned: int,
-    cloaking_checked: int,
     affected_page_count: int,
     findings: list,
     logo_src: str = "",
     hud_gif_src: str = "",
 ):
-    alert_count = len(findings)
-    all_good = alert_count == 0
+    crit_items = [f for f in findings if f["alert_tier"] == "CRITICAL"]
+    back_items = [f for f in findings if f["alert_tier"] != "CRITICAL"]
+    crit_count = len(crit_items)
+    back_count = len(back_items)
+    all_good = (crit_count == 0 and back_count == 0)
+
     clean_pages = max(0, total_scanned - affected_page_count)
     clean_pct = round((clean_pages / total_scanned) * 100, 1) if total_scanned > 0 else 100.0
 
     if all_good:
         pill_bg, pill_border, pill_fg, pill_dot = "#ecfdf5", "#a7f3d0", "#065f46", "#059669"
-        pill_text = "ปลอดภัย • ไม่พบลิงก์หรือแบนเนอร์เชื่อมไปเว็บพนัน"
-    else:
+        pill_text = "ปลอดภัย • ไม่พบปุ่มหรือลิงก์เชื่อมไปเว็บพนัน"
+    elif crit_count > 0:
         pill_bg, pill_border, pill_fg, pill_dot = "#fef2f2", "#fecaca", "#b91c1c", "#e11d48"
-        pill_text = f"พบลิงก์/แบนเนอร์เชื่อมไปเว็บพนัน {alert_count} จุด"
+        pill_text = f"อันตรายร้ายแรง {crit_count} จุด (เข้าถึงได้) • หลังบ้าน {back_count} จุด"
+    else:
+        pill_bg, pill_border, pill_fg, pill_dot = "#fffbeb", "#fde68a", "#b45309", "#d97706"
+        pill_text = f"พบเว็บพนัน-ไม่อันตราย {back_count} จุด (มีเฉพาะหลังบ้าน)"
 
     logo_cell_html = ""
     if logo_src:
@@ -1620,97 +1597,40 @@ def build_email_html(
           </table>
         """
 
-    if findings:
-        cards = []
-        for idx, item in enumerate(findings[:MAX_ISSUES_IN_EMAIL], start=1):
-            safe_page_url = html.escape(item["page_url"], quote=True)
-            repeat_badge = ""
-            if item.get("repeat_count", 1) > 1:
-                repeat_badge = f"""
-                  <span style="display:inline-block; background:#eff6ff; border:1px solid #bfdbfe; color:#1d4ed8; font-size:11px; font-weight:700; padding:3px 10px; border-radius:999px; margin-left:4px;">
-                    พบซ้ำ {item['repeat_count']} หน้า
-                  </span>
-                """
-
-            parent_row = ""
-            if item.get("parent_url") and item["parent_url"] != item["page_url"]:
-                parent_row = f"""
-                  <div><strong style="color:#007a4d;">คลิก/เข้ามาจากหน้า:</strong> {html.escape(item.get("parent_title", ""))}
-                  (<a href="{html.escape(item['parent_url'], quote=True)}" target="_blank" style="color:#0284c7;">เปิดหน้าต้นทาง</a>)</div>
-                """
-
-            kind_row = (
-                f'<div><strong style="color:#be123c;">ลักษณะจุดที่พบ:</strong> {html.escape(item["link_kind"])}</div>'
-                if item.get("link_kind")
-                else ""
-            )
-            anchor_row = (
-                f'<div><strong style="color:#007a4d;">ข้อความบนลิงก์/แบนเนอร์:</strong> "{html.escape(item["anchor_text"])}"</div>'
-                if item.get("anchor_text")
-                else ""
-            )
-            target_row = (
-                f'<div style="word-break:break-all;"><strong style="color:#be123c;">ลิงก์ปลายทางที่ชี้ไป:</strong> <a href="{html.escape(item["target_link"], quote=True)}" target="_blank" style="color:#be123c; font-weight:700;">{html.escape(item["target_link"])}</a></div>'
-                if item.get("target_link")
-                else ""
-            )
-            line_text = f"บรรทัดที่ ~{item['line_no']} (กด Ctrl+U)" if item.get("line_no") else "ไม่ระบุบรรทัด"
-
-            cards.append(
-                f"""
-                <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background:#ffffff; border:1px solid #fecdd3; border-left:4px solid #e11d48; border-radius:14px; margin-bottom:15px;">
-                  <tr>
-                    <td style="padding:17px 18px;">
-                      <div style="margin-bottom:8px;">
-                        <span style="display:inline-block; background:#fef2f2; border:1px solid #fecaca; color:#be123c; font-size:11px; font-weight:700; padding:3px 10px; border-radius:999px; margin-right:6px;">
-                          &#9679; เชื่อมไปเว็บพนัน
-                        </span>
-                        <span style="display:inline-block; background:#f8fafc; border:1px solid #e2e8f0; color:#334155; font-size:11px; font-weight:700; padding:3px 10px; border-radius:999px;">
-                          {html.escape(item["category"])}
-                        </span>
-                        {repeat_badge}
-                      </div>
-
-                      <div style="font-size:15px; font-weight:700; color:#0f172a; line-height:1.45; margin-bottom:10px;">
-                        {idx}. หน้า: {html.escape(item["page_title"])}
-                      </div>
-
-                      <div style="background:#f7fcf9; border:1px solid #cce9db; border-radius:11px; padding:11px 13px; font-size:12.5px; color:#334155; line-height:1.65; margin-bottom:10px;">
-                        {kind_row}
-                        {anchor_row}
-                        {target_row}
-                        <div><strong style="color:#007a4d;">โซน/การแสดงผล:</strong> {html.escape(item["zone"])} &bull; {html.escape(item["visibility"])}</div>
-                        {parent_row}
-                        <div><strong style="color:#007a4d;">พิกัดโค้ด:</strong> <code style="background:#e6f7ef; color:#065f46; padding:1px 6px; border-radius:5px;">{html.escape(item.get("dom_path", "-"))}</code> &bull; {html.escape(line_text)}</div>
-                        <div><strong style="color:#be123c;">เหตุผลที่เข้าข่าย:</strong> {html.escape(item["matched_detail"])}</div>
-                        <div style="margin-top:4px; font-family:Consolas,'Courier New',monospace; font-size:11px; color:#64748b; word-break:break-all;">
-                          <strong style="color:#334155;">หน้าที่พบลิงก์:</strong> {html.escape(item["page_url"])}
-                        </div>
-                      </div>
-
-                      <div style="background:#fffbeb; border:1px solid #fde68a; border-radius:10px; padding:9px 12px; font-size:12.5px; color:#78350f; line-height:1.55; margin-bottom:12px;">
-                        <div><strong>วิธีหาให้เจอ:</strong> {html.escape(item.get("ctrl_f_hint", ""))}</div>
-                        <div style="margin-top:3px;"><strong>การดำเนินการ:</strong> {html.escape(item["action_tip"])}</div>
-                      </div>
-
-                      <div>
-                        <a href="{safe_page_url}" target="_blank" style="display:inline-block; background:#e11d48; color:#ffffff; text-decoration:none; font-size:13px; font-weight:600; padding:8px 16px; border-radius:9px;">
-                          เปิดหน้าเว็บที่พบลิงก์ &#8594;
-                        </a>
-                      </div>
-                    </td>
-                  </tr>
-                </table>
-                """
-            )
-        body_section = f"""
-          <div style="margin-top:22px;">
-            <div style="font-size:15px; font-weight:700; color:#9f1239; margin-bottom:12px;">
-              รายการลิงก์และแบนเนอร์ที่เชื่อมไปเว็บพนัน ({alert_count} จุด)
+    sections_html = []
+    if crit_items:
+        crit_cards = "".join(
+            render_finding_card(i, item) for i, item in enumerate(crit_items[:MAX_ISSUES_IN_EMAIL], start=1)
+        )
+        sections_html.append(
+            f"""
+            <div style="margin-top:22px;">
+              <div style="font-size:15.5px; font-weight:700; color:#be123c; margin-bottom:10px;">
+                &#128680; แบบที่ 1: อันตรายร้ายแรง — คนทั่วไปเข้าเว็บเห็น / กดเข้าถึงได้ ({crit_count} จุด)
+              </div>
+              {crit_cards}
             </div>
-            {''.join(cards)}
-          </div>
-        """
+            """
+        )
+
+    if back_items:
+        rem_slots = max(1, MAX_ISSUES_IN_EMAIL - len(crit_items))
+        back_cards = "".join(
+            render_finding_card(i, item) for i, item in enumerate(back_items[:rem_slots], start=1)
+        )
+        sections_html.append(
+            f"""
+            <div style="margin-top:22px;">
+              <div style="font-size:15.5px; font-weight:700; color:#b45309; margin-bottom:10px;">
+                &#8505;&#65039; แบบที่ 2: พบเว็บพนัน-ไม่อันตราย — มีเฉพาะหลังบ้าน/ในโค้ดเท่านั้น ({back_count} จุด)
+              </div>
+              {back_cards}
+            </div>
+            """
+        )
+
+    if sections_html:
+        body_section = "".join(sections_html)
     else:
         body_section = f"""
           <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="margin-top:22px; background:#f2fbf7; border:1px solid #a7f3d0; border-radius:16px;">
@@ -1720,11 +1640,11 @@ def build_email_html(
                   &#10003;
                 </div>
                 <div style="font-size:17px; font-weight:700; color:#065f46; margin-bottom:6px;">
-                  ไม่พบลิงก์หรือแบนเนอร์ที่เชื่อมไปเว็บพนัน
+                  ไม่พบปุ่มกดหรือลิงก์ที่ปลายทางเชื่อมไปเว็บพนัน
                 </div>
                 <div style="font-size:13.5px; color:#047857; line-height:1.55;">
-                  สแกนหน้าเว็บและลิงก์ย่อยภายใต้ <strong>anamai.moph.go.th</strong> รวม {total_scanned} หน้า<br/>
-                  (ตรวจปลายทางลิงก์ย่อและทดสอบ Redirect แล้ว {cloaking_checked} หน้า) ไม่พบลิงก์เชื่อมไปเว็บพนันครับ
+                  สแกนหน้าเว็บและปุ่มกดย้ายหน้าเฉพาะภายใต้ <strong>www.anamai.moph.go.th</strong> รวม {total_scanned} หน้า<br/>
+                  ไม่พบลิงก์เว็บพนันทั้งหน้าบ้านและหลังบ้านครับ
                 </div>
               </td>
             </tr>
@@ -1752,7 +1672,7 @@ def build_email_html(
                       {html.escape(ORG_FULL_NAME)}
                     </div>
                     <div style="font-size:20px; font-weight:700; color:#0f172a; line-height:1.35; margin-top:2px;">
-                      ระบบเฝ้าระวังลิงก์และแบนเนอร์เว็บพนัน
+                      ระบบตรวจปุ่มกดและลิงก์ปลายทางเว็บพนัน
                     </div>
                     <div style="margin-top:9px;">
                       <span style="display:inline-block; background:{pill_bg}; border:1px solid {pill_border}; color:{pill_fg}; font-size:12px; font-weight:700; padding:4px 12px; border-radius:999px;">
@@ -1766,7 +1686,7 @@ def build_email_html(
               <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="margin-top:16px; background:#f8fcfa; border:1px solid #e2f0e8; border-radius:10px;">
                 <tr>
                   <td style="padding:9px 13px; font-size:12.5px; color:#475569; line-height:1.5;">
-                    เป้าหมาย: <strong style="color:#065f46;">www.anamai.moph.go.th/th/</strong>
+                    ขอบเขต: <strong style="color:#065f46;">www.anamai.moph.go.th (กรมอนามัยหลักเท่านั้น • ลิมิต {MAX_PAGES_TO_SCAN} หน้า)</strong>
                     &nbsp;&bull;&nbsp;
                     <span>{html.escape(date_th)} เวลา {html.escape(time_th)}</span>
                   </td>
@@ -1785,31 +1705,31 @@ def build_email_html(
                     <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background:#ffffff; border:1px solid #dcebe3; border-top:3px solid #008f5a; border-radius:14px;">
                       <tr>
                         <td align="center" style="padding:14px 8px;">
-                          <div style="font-size:12px; font-weight:600; color:#475569; margin-bottom:4px;">หน้าที่สแกนทั้งหมด</div>
+                          <div style="font-size:12px; font-weight:600; color:#475569; margin-bottom:4px;">หน้าที่สแกน</div>
                           <div style="font-family:Consolas,'Segoe UI',monospace; font-size:24px; font-weight:700; color:#0f172a;">{total_scanned}</div>
-                          <div style="font-size:11px; color:#64748b; margin-top:3px;">หน้า / ลิงก์ย่อย</div>
+                          <div style="font-size:11px; color:#64748b; margin-top:3px;">ลิมิต {MAX_PAGES_TO_SCAN} หน้า</div>
                         </td>
                       </tr>
                     </table>
                   </td>
                   <td width="33.33%" style="padding:0 3px;">
-                    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background:#ffffff; border:1px solid #dcebe3; border-top:3px solid #0284c7; border-radius:14px;">
+                    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background:{'#fff8f8' if crit_count > 0 else '#ffffff'}; border:1px solid {'#fecdd3' if crit_count > 0 else '#dcebe3'}; border-top:3px solid {'#e11d48' if crit_count > 0 else '#008f5a'}; border-radius:14px;">
                       <tr>
                         <td align="center" style="padding:14px 8px;">
-                          <div style="font-size:12px; font-weight:600; color:#475569; margin-bottom:4px;">ตรวจ Redirect</div>
-                          <div style="font-family:Consolas,'Segoe UI',monospace; font-size:24px; font-weight:700; color:#0284c7;">{cloaking_checked}</div>
-                          <div style="font-size:11px; color:#64748b; margin-top:3px;">จำลองจาก Google</div>
+                          <div style="font-size:12px; font-weight:600; color:#475569; margin-bottom:4px;">อันตรายร้ายแรง</div>
+                          <div style="font-family:Consolas,'Segoe UI',monospace; font-size:24px; font-weight:700; color:{'#e11d48' if crit_count > 0 else '#008f5a'};">{crit_count}</div>
+                          <div style="font-size:11px; color:{'#e11d48' if crit_count > 0 else '#64748b'}; margin-top:3px;">เข้าถึงได้/ดูเว็บเจอ</div>
                         </td>
                       </tr>
                     </table>
                   </td>
                   <td width="33.33%" style="padding-left:6px;">
-                    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background:{'#fff8f8' if alert_count > 0 else '#ffffff'}; border:1px solid {'#fecdd3' if alert_count > 0 else '#dcebe3'}; border-top:3px solid {'#e11d48' if alert_count > 0 else '#008f5a'}; border-radius:14px;">
+                    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background:{'#fffbeb' if back_count > 0 else '#ffffff'}; border:1px solid {'#fde68a' if back_count > 0 else '#dcebe3'}; border-top:3px solid {'#d97706' if back_count > 0 else '#008f5a'}; border-radius:14px;">
                       <tr>
                         <td align="center" style="padding:14px 8px;">
-                          <div style="font-size:12px; font-weight:600; color:#475569; margin-bottom:4px;">ลิงก์เชื่อมเว็บพนัน</div>
-                          <div style="font-family:Consolas,'Segoe UI',monospace; font-size:24px; font-weight:700; color:{'#e11d48' if alert_count > 0 else '#008f5a'};">{alert_count}</div>
-                          <div style="font-size:11px; color:{'#e11d48' if alert_count > 0 else '#008f5a'}; margin-top:3px;">{'พบลิงก์ต้องสงสัย' if alert_count > 0 else 'ไม่พบลิงก์พนัน'}</div>
+                          <div style="font-size:12px; font-weight:600; color:#475569; margin-bottom:4px;">ไม่อันตราย (หลังบ้าน)</div>
+                          <div style="font-family:Consolas,'Segoe UI',monospace; font-size:24px; font-weight:700; color:{'#d97706' if back_count > 0 else '#008f5a'};">{back_count}</div>
+                          <div style="font-size:11px; color:{'#b45309' if back_count > 0 else '#64748b'}; margin-top:3px;">มีเฉพาะในโค้ด</div>
                         </td>
                       </tr>
                     </table>
@@ -1824,10 +1744,10 @@ def build_email_html(
           <tr>
             <td style="background:#f6fbf8; border-top:1px solid #dcebe3; padding:18px 26px; text-align:center;">
               <a href="{html.escape(TARGET_ROOT_URL, quote=True)}" target="_blank" style="display:inline-block; background:#ffffff; border:1px solid #9bd7ba; color:#007a4d; text-decoration:none; font-size:12.5px; font-weight:600; padding:8px 16px; border-radius:9px; margin-bottom:10px;">
-                เปิดเว็บไซต์กรมอนามัย (anamai.moph.go.th) &#8599;
+                เปิดเว็บไซต์กรมอนามัย (www.anamai.moph.go.th) &#8599;
               </a>
               <div style="font-size:12px; color:#64748b; line-height:1.6;">
-                ระบบเฝ้าระวังลิงก์และแบนเนอร์เว็บพนันอัตโนมัติ (รอบตรวจ 08.00 น. และ 17.00 น.)
+                ระบบตรวจปุ่มกดและลิงก์ปลายทางเว็บพนันอัตโนมัติ (รอบตรวจ 08.00 น. และ 17.00 น.)
               </div>
             </td>
           </tr>
@@ -1840,25 +1760,25 @@ def build_email_html(
 
 
 def build_email_plain(date_th: str, time_th: str, total_scanned: int, findings: list):
+    crit_items = [f for f in findings if f["alert_tier"] == "CRITICAL"]
+    back_items = [f for f in findings if f["alert_tier"] != "CRITICAL"]
     lines = [
-        f"{ORG_FULL_NAME} — รายงานลิงก์และแบนเนอร์เชื่อมไปเว็บพนัน ({TARGET_ROOT_URL})",
+        f"{ORG_FULL_NAME} — รายงานตรวจปุ่มกดและลิงก์ปลายทางเว็บพนัน (www.anamai.moph.go.th)",
         f"ประจำวันที่ {date_th} เวลา {time_th}",
-        f"สแกนทั้งหมด {total_scanned} หน้า | พบลิงก์/แบนเนอร์เชื่อมไปเว็บพนัน {len(findings)} จุด",
+        f"สแกนทั้งหมด {total_scanned} หน้า | อันตรายร้ายแรง (เข้าถึงได้): {len(crit_items)} จุด | พบเว็บพนัน-ไม่อันตราย (หลังบ้าน): {len(back_items)} จุด",
         "",
     ]
-    if findings:
-        for idx, f in enumerate(findings, start=1):
-            lines.append(f"{idx}. [{f.get('link_kind') or f['category']}] หน้า: {f['page_title']}")
-            lines.append(f"   หน้าที่พบ: {f['page_url']}")
-            if f.get("anchor_text"):
-                lines.append(f"   ข้อความบนลิงก์/แบนเนอร์: {f['anchor_text']}")
-            if f.get("target_link"):
-                lines.append(f"   ลิงก์ปลายทาง: {f['target_link']}")
-            lines.append(f"   โซน/การแสดงผล: {f.get('zone', '-')} | {f.get('visibility', '-')}")
-            lines.append(f"   เหตุผล: {f['matched_detail']}")
-            lines.append("")
-    else:
-        lines.append("ไม่พบลิงก์หรือแบนเนอร์ที่เชื่อมไปเว็บพนัน")
+    for idx, f in enumerate(findings, start=1):
+        lines.append(f"{idx}. [{f['tier_label']}] หน้า: {f['page_title']}")
+        lines.append(f"   URL: {f['page_url']}")
+        if f.get("anchor_text"):
+            lines.append(f"   ข้อความบนปุ่ม/ลิงก์: {f['anchor_text']}")
+        if f.get("target_link"):
+            lines.append(f"   ปลายทาง: {f['target_link']}")
+        lines.append(f"   สถานะ: {f['visibility']}")
+        lines.append("")
+    if not findings:
+        lines.append("ไม่พบปุ่มกดหรือลิงก์ที่ปลายทางเชื่อมไปเว็บพนัน")
     return "\n".join(lines)
 
 
@@ -1904,9 +1824,12 @@ def main():
     session = create_session()
     logo_info = resolve_email_logo(session)
 
-    print(f"[ขั้นที่ 1] เริ่มสแกนลิงก์และแบนเนอร์จาก {TARGET_ROOT_URL} ...", flush=True)
+    print(
+        f"[ขั้นที่ 1] เริ่มสแกนเฉพาะกรมอนามัยหลัก (www.anamai.moph.go.th) ลิมิตสูงสุด {MAX_PAGES_TO_SCAN} หน้า ...",
+        flush=True,
+    )
     all_raw_findings = []
-    all_raw_findings.extend(check_sitemap_and_robots(session))
+    all_raw_findings.extend(check_sitemap_backend(session))
 
     queue = deque(
         [{"url": normalize_url(TARGET_ROOT_URL), "depth": 0, "parent_url": "", "parent_title": "หน้าแรก"}]
@@ -1933,7 +1856,7 @@ def main():
                     all_raw_findings.extend(res["findings"])
                     for f in res["findings"]:
                         print(
-                            f"  [!] เจอลิงก์/แบนเนอร์: {f.get('target_link') or f['page_url']} ที่หน้า {f['page_url']}",
+                            f"  [!] [{f['alert_tier']}] ปลายทาง: {f.get('target_link')} | ที่หน้า: {f['page_url']}",
                             flush=True,
                         )
 
@@ -1946,26 +1869,26 @@ def main():
         if POLITE_DELAY_SEC > 0:
             time.sleep(POLITE_DELAY_SEC)
 
-    print(f"สแกนเสร็จสิ้น รวม {len(scanned_urls)} หน้า", flush=True)
+    print(f"สแกนเสร็จสิ้น รวม {len(scanned_urls)} หน้า (จากลิมิต {MAX_PAGES_TO_SCAN} หน้า)", flush=True)
 
     cloaking_targets = scanned_urls[:MAX_CLOAKING_CHECK_PAGES]
-    print(f"[ขั้นที่ 2] ตรวจการเด้งไปเว็บอื่นเมื่อเข้าจาก Google จำนวน {len(cloaking_targets)} หน้า ...", flush=True)
-    with ThreadPoolExecutor(max_workers=3) as executor:
+    print(f"[ขั้นที่ 2] ตรวจการเด้งเมื่อเข้าจาก Google (มือถือ) จำนวน {len(cloaking_targets)} หน้า ...", flush=True)
+    with ThreadPoolExecutor(max_workers=4) as executor:
         fut_cloak = {executor.submit(check_cloaking_and_redirect, u): u for u in cloaking_targets}
         for fut in as_completed(fut_cloak):
             c_findings = fut.result()
             if c_findings:
                 all_raw_findings.extend(c_findings)
 
-    print("[ขั้นที่ 3] ตรวจหน้าเว็บย่อยที่ติดคำพนันบนผลการค้นหา ...", flush=True)
-    all_raw_findings.extend(check_public_search_index(session))
-
     affected_urls = {f["page_url"] for f in all_raw_findings}
     grouped_findings = group_and_deduplicate_findings(all_raw_findings)
-    alert_count = len(grouped_findings)
 
-    if SEND_EMAIL_ONLY_WHEN_FOUND and alert_count == 0:
-        print("ไม่พบลิงก์หรือแบนเนอร์ที่เชื่อมไปเว็บพนัน (ไม่ส่งอีเมล)", flush=True)
+    crit_count = sum(1 for f in grouped_findings if f["alert_tier"] == "CRITICAL")
+    back_count = sum(1 for f in grouped_findings if f["alert_tier"] != "CRITICAL")
+    total_alerts = len(grouped_findings)
+
+    if SEND_EMAIL_ONLY_WHEN_FOUND and total_alerts == 0:
+        print("ไม่พบปุ่มกดหรือลิงก์ที่ปลายทางเชื่อมไปเว็บพนัน (ไม่ส่งอีเมล)", flush=True)
         return
 
     now_th = datetime.now(TH_TZ)
@@ -1976,10 +1899,10 @@ def main():
     assets_to_publish = {}
     hud_bytes = generate_security_hud_gif(
         clean_pct=clean_pct,
-        all_good=(alert_count == 0),
+        critical_count=crit_count,
+        backend_count=back_count,
         clean_pages=clean_pages,
         total_scanned=len(scanned_urls),
-        alert_count=alert_count,
     )
     if hud_bytes:
         assets_to_publish["security_hud.gif"] = hud_bytes
@@ -2003,17 +1926,18 @@ def main():
         if fname not in hosted_urls
     }
 
-    if alert_count > 0:
-        subject = f"[ด่วน! พบ {alert_count} ลิงก์/แบนเนอร์พนัน] กรมอนามัย ({date_th} {time_th})"
+    if crit_count > 0:
+        subject = f"[อันตรายร้ายแรง! พบ {crit_count} จุดเข้าถึงได้ | หลังบ้าน {back_count} จุด] กรมอนามัย ({date_th} {time_th})"
+    elif back_count > 0:
+        subject = f"[พบเว็บพนัน-ไม่อันตราย {back_count} จุด (เฉพาะหลังบ้าน)] กรมอนามัย ({date_th} {time_th})"
     else:
-        subject = f"[ปลอดภัย] ไม่พบลิงก์พนัน กรมอนามัย {len(scanned_urls)} หน้า ({date_th} {time_th})"
+        subject = f"[ปลอดภัย] ตรวจปุ่มและลิงก์ กรมอนามัย {len(scanned_urls)} หน้า ({date_th} {time_th})"
 
     plain_body = build_email_plain(date_th, time_th, len(scanned_urls), grouped_findings)
     html_body = build_email_html(
         date_th=date_th,
         time_th=time_th,
         total_scanned=len(scanned_urls),
-        cloaking_checked=len(cloaking_targets),
         affected_page_count=len(affected_urls),
         findings=grouped_findings,
         logo_src=logo_src,
@@ -2021,7 +1945,10 @@ def main():
     )
 
     send_alert_email(subject, plain_body, html_body, inline_assets=cid_assets)
-    print(f"เสร็จสมบูรณ์! สแกน {len(scanned_urls)} หน้า พบลิงก์/แบนเนอร์ {alert_count} จุด", flush=True)
+    print(
+        f"เสร็จสมบูรณ์! สแกน {len(scanned_urls)} หน้า | อันตรายร้ายแรง: {crit_count} จุด | หลังบ้าน (ไม่อันตราย): {back_count} จุด",
+        flush=True,
+    )
 
 
 if __name__ == "__main__":
