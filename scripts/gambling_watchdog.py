@@ -346,6 +346,14 @@ def has_high_risk_tld(hostname: str):
 
 def normalize_url(url: str):
     clean = url.split("#")[0].strip()
+    parsed = urlparse(clean)
+    if parsed.scheme in ("http", "https") and parsed.hostname:
+        host = parsed.hostname.lower()
+        if host == "anamai.moph.go.th":
+            netloc = "www.anamai.moph.go.th"
+            if parsed.port:
+                netloc = f"{netloc}:{parsed.port}"
+            clean = parsed._replace(netloc=netloc).geturl()
     if clean.endswith("/") and len(urlparse(clean).path) > 1:
         clean = clean.rstrip("/")
     return clean
@@ -409,7 +417,7 @@ def inspect_external_destination(session, ext_url: str):
             allow_redirects=True,
             stream=True,
         ) as resp:
-            final_url = resp.url
+            final_url = normalize_url(resp.url)
             final_host = (urlparse(final_url).hostname or "").lower()
             result["final_url"] = final_url
 
@@ -490,11 +498,9 @@ def _is_tag_hidden_or_camouflaged(el):
 
 
 def find_nearest_visible_landmark(tag):
-    """หาหัวข้อหรือประโยคปกติที่คนดูมองเห็นซึ่งอยู่ก่อนหน้าจุดซ่อน เพื่อระบุตำแหน่งอ้างอิงบนหน้าเว็บให้ชัดเจน"""
     if tag is None:
         return "ไม่พบจุดอ้างอิงบนหน้าเว็บ"
 
-    # 1. เช็กก่อนว่าอยู่ในกล่อง/ย่อหน้าที่มีข้อความปกติร่วมอยู่ด้วยหรือไม่
     for anc in tag.parents:
         if getattr(anc, "name", "") in ("p", "li", "td", "div", "section", "article"):
             if _is_tag_hidden_or_camouflaged(anc):
@@ -508,7 +514,6 @@ def find_nearest_visible_landmark(tag):
                     return f'ในย่อหน้าเดียวกับข้อความ "{prefix[-65:]}"'
             break
 
-    # 2. ไล่ย้อนขึ้นไปหาหัวข้อ (H1-H5) หรือย่อหน้าปกติที่มองเห็นได้ก่อนหน้าจุดนี้
     checked = 0
     fallback_text = ""
     for prev in tag.previous_elements:
@@ -540,7 +545,6 @@ def find_nearest_visible_landmark(tag):
 
 
 def extract_hidden_block_context(tag):
-    """ดึงประโยคทั้งหมดของก้อนข้อความซ่อนที่หุ้มลิงก์พนันอยู่ และดึงโค้ด HTML ดิบสำหรับฝ่ายไอที"""
     if tag is None:
         return "", ""
 
@@ -563,11 +567,6 @@ def extract_hidden_block_context(tag):
 
 
 def analyze_element_visibility(tag, html_text: str, raw_needle: str = ""):
-    """
-    วิเคราะห์ตำแหน่งชัดเจน + แยกประเภท:
-    - CRITICAL (อันตรายร้ายแรง): คนทั่วไปดูเว็บเจอ / กดเข้าถึงได้จากหน้าเว็บ
-    - BACKEND_ONLY (พบเว็บพนัน-ไม่อันตราย): ซ่อนหรือพรางสีขาวในโค้ดหลังบ้านเท่านั้น ตาเปล่ามองไม่เห็น
-    """
     if tag is None:
         return {
             "alert_tier": "BACKEND_ONLY",
@@ -728,14 +727,15 @@ def make_finding(
     dedup_signature: str = "",
 ):
     is_critical = loc.get("alert_tier") == "CRITICAL"
+    clean_page_url = normalize_url(page_url)
     return {
         "alert_tier": loc.get("alert_tier", "CRITICAL"),
         "tier_label": loc.get("tier_label", "อันตรายร้ายแรง (เข้าถึงได้ / คนดูเว็บเจอ)"),
         "priority": 1 if is_critical else 2,
         "category": category,
-        "page_url": page_url,
+        "page_url": clean_page_url,
         "page_title": page_title,
-        "parent_url": parent_url,
+        "parent_url": normalize_url(parent_url) if parent_url else "",
         "parent_title": parent_title,
         "matched_detail": matched_detail,
         "action_tip": action_tip,
@@ -750,17 +750,17 @@ def make_finding(
         "ctrl_f_hint": loc.get("ctrl_f_hint", ""),
         "link_kind": link_kind,
         "anchor_text": anchor_text,
-        "target_link": target_link,
+        "target_link": normalize_url(target_link) if target_link else "",
         "dedup_signature": dedup_signature or f"{loc.get('alert_tier')}|{category}|{target_link}|{anchor_text}",
         "repeat_count": 1,
-        "sample_pages": [page_url],
+        "sample_pages": [clean_page_url],
     }
 
 
 def inspect_single_page(session, page_info: dict):
-    url = page_info["url"]
+    url = normalize_url(page_info["url"])
     depth = page_info.get("depth", 0)
-    parent_url = page_info.get("parent_url", "")
+    parent_url = normalize_url(page_info.get("parent_url", "")) if page_info.get("parent_url") else ""
     parent_title = page_info.get("parent_title", "")
 
     req_headers = {}
@@ -777,7 +777,7 @@ def inspect_single_page(session, page_info: dict):
                 stream=True,
             ) as resp:
                 status = resp.status_code
-                final_url = resp.url
+                final_url = normalize_url(resp.url)
                 content_type = (resp.headers.get("Content-Type") or "").lower()
 
                 if not is_anamai_main_url(final_url):
@@ -921,7 +921,7 @@ def inspect_single_page(session, page_info: dict):
                 if not is_anamai_main_url(full_href) and not is_binary_asset_url(full_href):
                     if is_shortener_domain(host) or (not is_safe_domain(host) and not has_high_risk_tld(host) and not a_strong):
                         chk = inspect_external_destination(session, full_href)
-                        resolved_dest = chk["final_url"]
+                        resolved_dest = normalize_url(chk["final_url"])
                         if chk["is_gambling"]:
                             ext_dest_reason = chk["reason"]
 
@@ -969,7 +969,7 @@ def inspect_single_page(session, page_info: dict):
             for el in soup.find_all(["iframe", "embed", "object"]):
                 src = (el.get("src") or el.get("data") or "").strip()
                 if src:
-                    full_src = urljoin(final_url, src)
+                    full_src = normalize_url(urljoin(final_url, src))
                     src_host = (urlparse(full_src).hostname or "").lower()
                     s_strong, _ = find_gambling_terms(unquote(full_src))
                     if has_high_risk_tld(src_host) or s_strong:
@@ -1017,15 +1017,16 @@ def inspect_single_page(session, page_info: dict):
 
 def check_cloaking_and_redirect(url: str):
     findings = []
+    clean_u = normalize_url(url)
     try:
         with requests.get(
-            url,
+            clean_u,
             headers=MOBILE_GOOGLE_REF_HEADERS,
             timeout=REQUEST_TIMEOUT,
             allow_redirects=True,
             stream=True,
         ) as resp:
-            final_url = resp.url
+            final_url = normalize_url(resp.url)
             if not is_anamai_main_url(final_url):
                 final_host = (urlparse(final_url).hostname or "").lower()
                 u_strong, _ = find_gambling_terms(unquote(final_url))
@@ -1046,8 +1047,8 @@ def check_cloaking_and_redirect(url: str):
                     findings.append(
                         make_finding(
                             category="หน้าเว็บเด้งไปเว็บอื่นเมื่อเข้าจาก Google",
-                            page_url=url,
-                            page_title=f"ทดสอบเข้าจาก Google: {url}",
+                            page_url=clean_u,
+                            page_title=f"ทดสอบเข้าจาก Google: {clean_u}",
                             parent_url=TARGET_ROOT_URL,
                             parent_title="ตรวจการเด้งไปเว็บอื่น",
                             matched_detail=f"ดีดปลายทางไปยัง: {final_url}",
@@ -1055,7 +1056,7 @@ def check_cloaking_and_redirect(url: str):
                             loc=loc,
                             link_kind="ลิงก์เด้งอัตโนมัติ (Mobile/Google)",
                             target_link=final_url,
-                            dedup_signature=f"CRITICAL|cloak_redir|{url}|{final_url}",
+                            dedup_signature=f"CRITICAL|cloak_redir|{clean_u}|{final_url}",
                         )
                     )
     except Exception:
@@ -1073,7 +1074,7 @@ def check_sitemap_backend(session):
             bad_locs = []
             for loc_el in root_xml.iter():
                 if loc_el.tag.lower().endswith("loc") and loc_el.text:
-                    loc_url = loc_el.text.strip()
+                    loc_url = normalize_url(loc_el.text.strip())
                     if not is_anamai_main_url(loc_url):
                         u_host = (urlparse(loc_url).hostname or "").lower()
                         u_strong, _ = find_gambling_terms(unquote(loc_url))
@@ -1119,15 +1120,21 @@ def group_and_deduplicate_findings(raw_findings: list):
 
     for f in raw_findings:
         sig = f.get("dedup_signature") or f"{f['alert_tier']}|{f['category']}|{f['page_url']}"
+        clean_p = normalize_url(f["page_url"])
+        f["page_url"] = clean_p
+
         if sig not in grouped:
+            f["sample_pages"] = [clean_p]
             grouped[sig] = f
             order.append(sig)
         else:
             existing = grouped[sig]
-            if f["page_url"] not in existing["sample_pages"]:
+            normalized_samples = [normalize_url(u) for u in existing["sample_pages"]]
+            existing["sample_pages"] = list(dict.fromkeys(normalized_samples))
+            if clean_p not in existing["sample_pages"]:
                 existing["repeat_count"] += 1
                 if len(existing["sample_pages"]) < 6:
-                    existing["sample_pages"].append(f["page_url"])
+                    existing["sample_pages"].append(clean_p)
 
     result = [grouped[k] for k in order]
     result.sort(key=lambda x: (x.get("priority", 2), -x.get("repeat_count", 1)))
@@ -1988,10 +1995,11 @@ def main():
     all_raw_findings = []
     all_raw_findings.extend(check_sitemap_backend(session))
 
+    root_norm = normalize_url(TARGET_ROOT_URL)
     queue = deque(
-        [{"url": normalize_url(TARGET_ROOT_URL), "depth": 0, "parent_url": "", "parent_title": "หน้าแรก"}]
+        [{"url": root_norm, "depth": 0, "parent_url": "", "parent_title": "หน้าแรก"}]
     )
-    visited = {normalize_url(TARGET_ROOT_URL)}
+    visited = {root_norm}
     scanned_urls = []
 
     while queue and len(scanned_urls) < MAX_PAGES_TO_SCAN:
@@ -2008,7 +2016,11 @@ def main():
             for fut in as_completed(fut_map):
                 item = fut_map[fut]
                 res = fut.result()
-                scanned_urls.append(item["url"])
+                done_url = normalize_url(res.get("final_url") or item["url"])
+                visited.add(done_url)
+                if done_url not in scanned_urls:
+                    scanned_urls.append(done_url)
+
                 if res["findings"]:
                     all_raw_findings.extend(res["findings"])
                     for f in res["findings"]:
@@ -2018,12 +2030,13 @@ def main():
                         )
 
                 for nxt in res["discovered_links"]:
-                    n_url = nxt["url"]
+                    n_url = normalize_url(nxt["url"])
                     if n_url not in visited and (len(visited) < MAX_PAGES_TO_SCAN * 2):
                         visited.add(n_url)
+                        nxt["url"] = n_url
                         queue.append(nxt)
 
-        if len(scanned_urls) % 250 == 0:
+        if len(scanned_urls) % 250 == 0 and len(scanned_urls) > 0:
             print(f"  ... สแกนไปแล้ว {len(scanned_urls):,} / {MAX_PAGES_TO_SCAN:,} หน้า", flush=True)
 
         if POLITE_DELAY_SEC > 0:
@@ -2040,8 +2053,12 @@ def main():
             if c_findings:
                 all_raw_findings.extend(c_findings)
 
-    affected_urls = {f["page_url"] for f in all_raw_findings}
     grouped_findings = group_and_deduplicate_findings(all_raw_findings)
+    affected_urls = {
+        normalize_url(u)
+        for f in grouped_findings
+        for u in ([f["page_url"]] + f.get("sample_pages", []))
+    }
 
     crit_count = sum(1 for f in grouped_findings if f["alert_tier"] == "CRITICAL")
     back_count = sum(1 for f in grouped_findings if f["alert_tier"] != "CRITICAL")
