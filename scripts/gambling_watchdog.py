@@ -51,8 +51,9 @@ MAX_WORKERS = 10
 POLITE_DELAY_SEC = 0.05
 REQUEST_TIMEOUT = (6, 12)
 
-# โลโก้และตั้งค่าภาพเคลื่อนไหว
+# โลโก้ (ใช้ลิงก์เดียวกันทั้งในอีเมลและการ์ดแจ้งเตือน LINE)
 CUSTOM_LOGO_URL = "https://i.postimg.cc/Njp510Cj/Gemini-Generated-Image-eu6fm9eu6fm9eu6f.jpg"
+LINE_LOGO_URL = CUSTOM_LOGO_URL
 LOGO_SIZE_PX = 84
 ENABLE_ANIMATED_HUD_GIF = True
 HOST_GIFS_ON_GITHUB_BRANCH = True
@@ -2055,6 +2056,61 @@ def build_line_message(date_th: str, time_th: str, total_scanned: int, findings:
             "ผลการประเมิน: ไม่พบลิงก์หรือปุ่มเชื่อมโยงที่นำไปสู่เว็บไซต์การพนัน ทั้งในส่วนแสดงผลหน้าเว็บไซต์และโค้ดระบบหลังบ้าน"
         )
 
+    header_contents = []
+    line_logo_uri = _safe_line_uri(LINE_LOGO_URL) if (LINE_LOGO_URL or "").strip() else ""
+    if line_logo_uri and line_logo_uri != TARGET_ROOT_URL:
+        header_contents.append(
+            {
+                "type": "box",
+                "layout": "vertical",
+                "width": "50px",
+                "height": "50px",
+                "cornerRadius": "25px",
+                "backgroundColor": "#FFFFFF",
+                "borderColor": "#A7F3D0",
+                "borderWidth": "2px",
+                "paddingAll": "2px",
+                "flex": 0,
+                "contents": [
+                    {
+                        "type": "image",
+                        "url": line_logo_uri,
+                        "size": "full",
+                        "aspectMode": "cover",
+                        "aspectRatio": "1:1",
+                    }
+                ],
+            }
+        )
+
+    header_contents.append(
+        {
+            "type": "box",
+            "layout": "vertical",
+            "flex": 1,
+            "justifyContent": "center",
+            "contents": [
+                {
+                    "type": "text",
+                    "text": ORG_FULL_NAME,
+                    "color": "#A7F3D0",
+                    "size": "xs",
+                    "weight": "bold",
+                    "wrap": True,
+                },
+                {
+                    "type": "text",
+                    "text": "รายงานผลการตรวจสอบความปลอดภัยเว็บไซต์",
+                    "color": "#FFFFFF",
+                    "size": "sm",
+                    "weight": "bold",
+                    "margin": "xs",
+                    "wrap": True,
+                },
+            ],
+        }
+    )
+
     def _info_row(label: str, value: str) -> dict:
         return {
             "type": "box",
@@ -2247,7 +2303,6 @@ def build_line_message(date_th: str, time_th: str, total_scanned: int, findings:
                         "margin": "xs",
                     }
                 )
-            # ปุ่มกดตรงไปยังหน้าเว็บที่มีปัญหาของรายการนี้
             item_contents.append(
                 {
                     "type": "button",
@@ -2318,27 +2373,12 @@ def build_line_message(date_th: str, time_th: str, total_scanned: int, findings:
             "size": "mega",
             "header": {
                 "type": "box",
-                "layout": "vertical",
+                "layout": "horizontal",
+                "spacing": "md",
+                "alignItems": "center",
                 "backgroundColor": header_bg,
                 "paddingAll": "16px",
-                "contents": [
-                    {
-                        "type": "text",
-                        "text": ORG_FULL_NAME,
-                        "color": "#A7F3D0",
-                        "size": "xs",
-                        "weight": "bold",
-                    },
-                    {
-                        "type": "text",
-                        "text": "รายงานผลการตรวจสอบความปลอดภัยเว็บไซต์",
-                        "color": "#FFFFFF",
-                        "size": "md",
-                        "weight": "bold",
-                        "margin": "xs",
-                        "wrap": True,
-                    },
-                ],
+                "contents": header_contents,
             },
             "body": {
                 "type": "box",
