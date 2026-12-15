@@ -15,7 +15,7 @@ from email.mime.image import MIMEImage
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from pathlib import Path
-from urllib.parse import unquote, urljoin, urlparse
+from urllib.parse import quote, unquote, urljoin, urlparse
 import xml.etree.ElementTree as ET
 
 import requests
@@ -1988,6 +1988,17 @@ def send_alert_email(subject: str, plain_body: str, html_body: str, inline_asset
         server.send_message(msg)
 
 
+def _safe_line_uri(url: str) -> str:
+    raw = (url or "").strip()
+    parsed = urlparse(raw)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        return TARGET_ROOT_URL
+    safe_path = quote(parsed.path, safe="/:@!$&'()*+,;=-._~%")
+    safe_query = quote(parsed.query, safe="=&/:@!$&'()*+,;=-._~%")
+    rebuilt = parsed._replace(path=safe_path, query=safe_query, fragment="").geturl()
+    return rebuilt if len(rebuilt) <= 1000 else TARGET_ROOT_URL
+
+
 def build_line_message(date_th: str, time_th: str, total_scanned: int, findings: list) -> dict:
     crit_items = [f for f in findings if f["alert_tier"] == "CRITICAL"]
     back_items = [f for f in findings if f["alert_tier"] != "CRITICAL"]
@@ -1995,19 +2006,22 @@ def build_line_message(date_th: str, time_th: str, total_scanned: int, findings:
     back_count = len(back_items)
     all_good = (crit_count == 0 and back_count == 0)
 
+    # คุมธีมสีเขียวกรมอนามัยเป็นหลักตลอดทั้งการ์ด
+    header_bg = "#006B42"
+    body_bg = "#F2FBF7"
+    footer_bg = "#E6F7EF"
+    border_green = "#B7E4CE"
+
     if crit_count > 0:
-        header_bg = "#991B1B"
-        status_bg, status_border, status_fg = "#FEF2F2", "#FECACA", "#991B1B"
+        status_bg, status_border, status_fg = "#FEF2F2", "#FCA5A5", "#991B1B"
         status_title = f"สถานะ: พบความเสี่ยงระดับสูง ({crit_count} รายการ)"
         alt_text = f"[แจ้งเตือนด่วน] พบความเสี่ยงระดับสูง {crit_count} รายการ | กรมอนามัย ({date_th} {time_th})"
     elif back_count > 0:
-        header_bg = "#92400E"
-        status_bg, status_border, status_fg = "#FFFBEB", "#FDE68A", "#92400E"
+        status_bg, status_border, status_fg = "#FFFBEB", "#FCD34D", "#92400E"
         status_title = f"สถานะ: พบรายการเฝ้าระวังในโค้ด/หลังบ้าน ({back_count} รายการ)"
         alt_text = f"[รายงานเฝ้าระวัง] พบรายการซ่อนในโค้ด {back_count} รายการ | กรมอนามัย ({date_th} {time_th})"
     else:
-        header_bg = "#006B42"
-        status_bg, status_border, status_fg = "#ECFDF5", "#A7F3D0", "#065F46"
+        status_bg, status_border, status_fg = "#DCFCE7", "#86EFAC", "#065F46"
         status_title = "สถานะ: ปกติ (ไม่พบความผิดปกติ)"
         alt_text = f"[รายงานปกติ] ตรวจสอบเว็บไซต์กรมอนามัย {total_scanned:,} หน้า ไม่พบความผิดปกติ ({date_th} {time_th})"
 
@@ -2028,7 +2042,7 @@ def build_line_message(date_th: str, time_th: str, total_scanned: int, findings:
         for idx, item in enumerate(findings[:MAX_ISSUES_IN_LINE], start=1):
             tier_txt = "ความเสี่ยงระดับสูง" if item["alert_tier"] == "CRITICAL" else "เฝ้าระวัง/หลังบ้าน"
             plain_lines.append(f"{idx}. [{tier_txt}] {(item.get('page_title') or item['page_url'])[:80]}")
-            plain_lines.append(f"   หน้าเว็บ: {item['page_url']}")
+            plain_lines.append(f"   หน้าเว็บที่มีปัญหา: {item['page_url']}")
             if item.get("target_link"):
                 plain_lines.append(f"   ปลายทาง: {item['target_link']}")
         if len(findings) > MAX_ISSUES_IN_LINE:
@@ -2046,7 +2060,7 @@ def build_line_message(date_th: str, time_th: str, total_scanned: int, findings:
             "type": "box",
             "layout": "horizontal",
             "contents": [
-                {"type": "text", "text": label or "-", "size": "xs", "color": "#64748B", "flex": 4},
+                {"type": "text", "text": label or "-", "size": "xs", "color": "#047857", "flex": 4},
                 {
                     "type": "text",
                     "text": value or "-",
@@ -2067,8 +2081,8 @@ def build_line_message(date_th: str, time_th: str, total_scanned: int, findings:
             "backgroundColor": status_bg,
             "borderColor": status_border,
             "borderWidth": "1px",
-            "cornerRadius": "8px",
-            "paddingAll": "10px",
+            "cornerRadius": "10px",
+            "paddingAll": "11px",
             "contents": [
                 {
                     "type": "text",
@@ -2083,6 +2097,11 @@ def build_line_message(date_th: str, time_th: str, total_scanned: int, findings:
         {
             "type": "box",
             "layout": "vertical",
+            "backgroundColor": "#FFFFFF",
+            "borderColor": border_green,
+            "borderWidth": "1px",
+            "cornerRadius": "10px",
+            "paddingAll": "12px",
             "spacing": "sm",
             "margin": "md",
             "contents": [
@@ -2091,7 +2110,6 @@ def build_line_message(date_th: str, time_th: str, total_scanned: int, findings:
                 _info_row("ขอบเขตที่สแกน", f"{total_scanned:,} / {MAX_PAGES_TO_SCAN:,} หน้า"),
             ],
         },
-        {"type": "separator", "margin": "md", "color": "#E2E8F0"},
         {
             "type": "box",
             "layout": "horizontal",
@@ -2102,25 +2120,26 @@ def build_line_message(date_th: str, time_th: str, total_scanned: int, findings:
                     "type": "box",
                     "layout": "vertical",
                     "flex": 1,
-                    "backgroundColor": "#FEF2F2" if crit_count > 0 else "#F8FAFC",
-                    "borderColor": "#FECACA" if crit_count > 0 else "#E2E8F0",
+                    "backgroundColor": "#FEF2F2" if crit_count > 0 else "#FFFFFF",
+                    "borderColor": "#FCA5A5" if crit_count > 0 else border_green,
                     "borderWidth": "1px",
-                    "cornerRadius": "8px",
+                    "cornerRadius": "10px",
                     "paddingAll": "10px",
                     "contents": [
                         {
                             "type": "text",
                             "text": "ความเสี่ยงระดับสูง",
                             "size": "xxs",
-                            "color": "#475569",
+                            "color": "#991B1B" if crit_count > 0 else "#065F46",
                             "align": "center",
+                            "wrap": True,
                         },
                         {
                             "type": "text",
                             "text": f"{crit_count} รายการ",
                             "size": "md",
                             "weight": "bold",
-                            "color": "#B91C1C" if crit_count > 0 else "#065F46",
+                            "color": "#B91C1C" if crit_count > 0 else "#007A4D",
                             "align": "center",
                             "margin": "xs",
                         },
@@ -2130,25 +2149,26 @@ def build_line_message(date_th: str, time_th: str, total_scanned: int, findings:
                     "type": "box",
                     "layout": "vertical",
                     "flex": 1,
-                    "backgroundColor": "#FFFBEB" if back_count > 0 else "#F8FAFC",
-                    "borderColor": "#FDE68A" if back_count > 0 else "#E2E8F0",
+                    "backgroundColor": "#FFFBEB" if back_count > 0 else "#FFFFFF",
+                    "borderColor": "#FCD34D" if back_count > 0 else border_green,
                     "borderWidth": "1px",
-                    "cornerRadius": "8px",
+                    "cornerRadius": "10px",
                     "paddingAll": "10px",
                     "contents": [
                         {
                             "type": "text",
                             "text": "ซ่อนในโค้ด/หลังบ้าน",
                             "size": "xxs",
-                            "color": "#475569",
+                            "color": "#92400E" if back_count > 0 else "#065F46",
                             "align": "center",
+                            "wrap": True,
                         },
                         {
                             "type": "text",
                             "text": f"{back_count} รายการ",
                             "size": "md",
                             "weight": "bold",
-                            "color": "#B45309" if back_count > 0 else "#065F46",
+                            "color": "#B45309" if back_count > 0 else "#007A4D",
                             "align": "center",
                             "margin": "xs",
                         },
@@ -2161,31 +2181,43 @@ def build_line_message(date_th: str, time_th: str, total_scanned: int, findings:
     if all_good:
         body_contents.append(
             {
-                "type": "text",
-                "text": "ไม่พบลิงก์หรือปุ่มเชื่อมโยงที่นำไปสู่เว็บไซต์การพนัน ทั้งในส่วนแสดงผลหน้าเว็บไซต์และโค้ดระบบหลังบ้าน",
-                "size": "xs",
-                "color": "#334155",
-                "wrap": True,
+                "type": "box",
+                "layout": "vertical",
+                "backgroundColor": "#FFFFFF",
+                "borderColor": border_green,
+                "borderWidth": "1px",
+                "cornerRadius": "10px",
+                "paddingAll": "11px",
                 "margin": "md",
+                "contents": [
+                    {
+                        "type": "text",
+                        "text": "ไม่พบลิงก์หรือปุ่มเชื่อมโยงที่นำไปสู่เว็บไซต์การพนัน ทั้งในส่วนแสดงผลหน้าเว็บไซต์และโค้ดระบบหลังบ้าน",
+                        "size": "xs",
+                        "color": "#065F46",
+                        "wrap": True,
+                    }
+                ],
             }
         )
     else:
         max_flex_items = 5
-        body_contents.append({"type": "separator", "margin": "md", "color": "#E2E8F0"})
         body_contents.append(
             {
                 "type": "text",
-                "text": f"รายการที่ตรวจพบ (แสดง {min(len(findings), max_flex_items)} จาก {len(findings)} รายการ)",
+                "text": f"รายการหน้าที่พบปัญหา (แสดง {min(len(findings), max_flex_items)} จาก {len(findings)} รายการ)",
                 "size": "xs",
                 "weight": "bold",
-                "color": "#0F172A",
-                "margin": "md",
+                "color": "#065F46",
+                "margin": "lg",
             }
         )
         for idx, item in enumerate(findings[:max_flex_items], start=1):
             is_crit = item["alert_tier"] == "CRITICAL"
             tier_txt = "ความเสี่ยงระดับสูง" if is_crit else "เฝ้าระวัง/หลังบ้าน"
             title_txt = (item.get("page_title") or item["page_url"] or "-")[:70]
+            issue_uri = _safe_line_uri(item["page_url"])
+
             item_contents = [
                 {
                     "type": "text",
@@ -2199,7 +2231,7 @@ def build_line_message(date_th: str, time_th: str, total_scanned: int, findings:
                     "type": "text",
                     "text": f"หน้าเว็บ: {item['page_url']}",
                     "size": "xxs",
-                    "color": "#475569",
+                    "color": "#334155",
                     "wrap": True,
                     "margin": "xs",
                 },
@@ -2215,30 +2247,68 @@ def build_line_message(date_th: str, time_th: str, total_scanned: int, findings:
                         "margin": "xs",
                     }
                 )
+            # ปุ่มกดตรงไปยังหน้าเว็บที่มีปัญหาของรายการนี้
+            item_contents.append(
+                {
+                    "type": "button",
+                    "style": "primary",
+                    "color": "#007A4D",
+                    "height": "sm",
+                    "margin": "sm",
+                    "action": {
+                        "type": "uri",
+                        "label": f"เปิดหน้าเว็บที่พบปัญหา #{idx}",
+                        "uri": issue_uri,
+                    },
+                }
+            )
+
             body_contents.append(
                 {
                     "type": "box",
                     "layout": "vertical",
-                    "backgroundColor": "#F8FAFC",
-                    "borderColor": "#E2E8F0",
+                    "backgroundColor": "#FFFFFF",
+                    "borderColor": "#FCA5A5" if is_crit else border_green,
                     "borderWidth": "1px",
-                    "cornerRadius": "6px",
-                    "paddingAll": "8px",
+                    "cornerRadius": "10px",
+                    "paddingAll": "10px",
                     "margin": "sm",
                     "contents": item_contents,
                 }
             )
+
         if len(findings) > max_flex_items:
             body_contents.append(
                 {
                     "type": "text",
                     "text": f"มีรายการเพิ่มเติมอีก {len(findings) - max_flex_items} รายการ โปรดตรวจสอบรายละเอียดฉบับเต็มทางอีเมล",
                     "size": "xxs",
-                    "color": "#64748B",
+                    "color": "#047857",
                     "wrap": True,
                     "margin": "sm",
                 }
             )
+
+    footer_contents = [
+        {
+            "type": "button",
+            "style": "primary",
+            "color": "#006B42",
+            "height": "sm",
+            "action": {
+                "type": "uri",
+                "label": "เปิดเว็บไซต์กรมอนามัย (หน้าหลัก)",
+                "uri": TARGET_ROOT_URL,
+            },
+        },
+        {
+            "type": "text",
+            "text": "ระบบเฝ้าระวังและตรวจสอบลิงก์อัตโนมัติ • กรมอนามัย",
+            "size": "xxs",
+            "color": "#047857",
+            "align": "center",
+        },
+    ]
 
     flex_message = {
         "type": "flex",
@@ -2255,7 +2325,7 @@ def build_line_message(date_th: str, time_th: str, total_scanned: int, findings:
                     {
                         "type": "text",
                         "text": ORG_FULL_NAME,
-                        "color": "#D1FAE5" if all_good else "#FEE2E2",
+                        "color": "#A7F3D0",
                         "size": "xs",
                         "weight": "bold",
                     },
@@ -2273,7 +2343,8 @@ def build_line_message(date_th: str, time_th: str, total_scanned: int, findings:
             "body": {
                 "type": "box",
                 "layout": "vertical",
-                "paddingAll": "16px",
+                "backgroundColor": body_bg,
+                "paddingAll": "14px",
                 "contents": body_contents,
             },
             "footer": {
@@ -2281,27 +2352,8 @@ def build_line_message(date_th: str, time_th: str, total_scanned: int, findings:
                 "layout": "vertical",
                 "spacing": "sm",
                 "paddingAll": "12px",
-                "backgroundColor": "#F8FAFC",
-                "contents": [
-                    {
-                        "type": "button",
-                        "style": "primary",
-                        "color": "#006B42",
-                        "height": "sm",
-                        "action": {
-                            "type": "uri",
-                            "label": "เปิดเว็บไซต์กรมอนามัย",
-                            "uri": TARGET_ROOT_URL,
-                        },
-                    },
-                    {
-                        "type": "text",
-                        "text": "ระบบเฝ้าระวังและตรวจสอบลิงก์อัตโนมัติ • กรมอนามัย",
-                        "size": "xxs",
-                        "color": "#94A3B8",
-                        "align": "center",
-                    },
-                ],
+                "backgroundColor": footer_bg,
+                "contents": footer_contents,
             },
         },
     }
