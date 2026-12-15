@@ -52,7 +52,7 @@ POLITE_DELAY_SEC = 0.05
 REQUEST_TIMEOUT = (6, 12)
 
 # โลโก้ (ใช้ลิงก์เดียวกันทั้งในอีเมลและการ์ดแจ้งเตือน LINE)
-CUSTOM_LOGO_URL = "https://i.postimg.cc/Njp510Cj/Gemini-Generated-Image-eu6fm9eu6fm9eu6f.jpg"
+CUSTOM_LOGO_URL = "https://i.postimg.cc/TYP8zfNv/i.jpg"
 LOGO_SIZE_PX = 84
 ENABLE_ANIMATED_HUD_GIF = True
 HOST_GIFS_ON_GITHUB_BRANCH = True
@@ -280,7 +280,7 @@ MOBILE_GOOGLE_REF_HEADERS = {
         "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Mobile/15E148 Safari/604.1"
     ),
     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-    "Accept-Language": "th-TH,th;q=0.9,en;q=0.8",
+    "Accept-Language": "th-TH,th;q=0.9,en-US;q=0.8",
     "Referer": "https://www.google.com/",
 }
 
