@@ -37,8 +37,8 @@ ORG_FULL_NAME = "กรมอนามัย กระทรวงสาธา�
 # True = ส่งอีเมลเฉพาะตอนพบจุดต้องสงสัย | False = ส่งรายงานสรุปทุก 08.00 และ 17.00 น.
 SEND_EMAIL_ONLY_WHEN_FOUND = True
 
-# True = ส่ง LINE เฉพาะตอนพบจุดต้องสงสัย | False = ส่ง LINE สรุปทุกรอบ (ปรับเป็น False ชั่วคราวตอนทดสอบได้)
-SEND_LINE_ONLY_WHEN_FOUND = False
+# True = ส่ง LINE เฉพาะตอนพบจุดต้องสงสัย | False = ส่ง LINE สรุปทุกรอบ (ปรับเป็น False ชั่วคราวตอนทดสอบการ์ดได้)
+SEND_LINE_ONLY_WHEN_FOUND = True
 MAX_ISSUES_IN_LINE = 10
 
 # ล็อกเฉพาะกรมอนามัยหลัก ตั้งลิมิตสูงสุด 3,000 หน้า
@@ -1988,56 +1988,331 @@ def send_alert_email(subject: str, plain_body: str, html_body: str, inline_asset
         server.send_message(msg)
 
 
-def build_line_message(date_th: str, time_th: str, total_scanned: int, findings: list) -> str:
+def build_line_message(date_th: str, time_th: str, total_scanned: int, findings: list) -> dict:
     crit_items = [f for f in findings if f["alert_tier"] == "CRITICAL"]
     back_items = [f for f in findings if f["alert_tier"] != "CRITICAL"]
     crit_count = len(crit_items)
     back_count = len(back_items)
+    all_good = (crit_count == 0 and back_count == 0)
 
     if crit_count > 0:
-        header = f"🚨 แจ้งเตือนด่วน! พบจุดอันตรายร้ายแรง {crit_count} จุด"
+        header_bg = "#991B1B"
+        status_bg, status_border, status_fg = "#FEF2F2", "#FECACA", "#991B1B"
+        status_title = f"สถานะ: พบความเสี่ยงระดับสูง ({crit_count} รายการ)"
+        alt_text = f"[แจ้งเตือนด่วน] พบความเสี่ยงระดับสูง {crit_count} รายการ | กรมอนามัย ({date_th} {time_th})"
     elif back_count > 0:
-        header = f"⚠️ พบจุดซ่อน/หลังบ้าน {back_count} จุด (ไม่อันตรายหน้าเว็บ)"
+        header_bg = "#92400E"
+        status_bg, status_border, status_fg = "#FFFBEB", "#FDE68A", "#92400E"
+        status_title = f"สถานะ: พบรายการเฝ้าระวังในโค้ด/หลังบ้าน ({back_count} รายการ)"
+        alt_text = f"[รายงานเฝ้าระวัง] พบรายการซ่อนในโค้ด {back_count} รายการ | กรมอนามัย ({date_th} {time_th})"
     else:
-        header = "✅ ปลอดภัย! ไม่พบลิงก์เว็บพนัน"
+        header_bg = "#006B42"
+        status_bg, status_border, status_fg = "#ECFDF5", "#A7F3D0", "#065F46"
+        status_title = "สถานะ: ปกติ (ไม่พบความผิดปกติ)"
+        alt_text = f"[รายงานปกติ] ตรวจสอบเว็บไซต์กรมอนามัย {total_scanned:,} หน้า ไม่พบความผิดปกติ ({date_th} {time_th})"
 
-    lines = [
-        header,
+    plain_lines = [
+        "รายงานผลการตรวจสอบความปลอดภัยเว็บไซต์",
         f"หน่วยงาน: {ORG_FULL_NAME}",
-        "เว็บที่ตรวจ: www.anamai.moph.go.th",
-        f"เวลาตรวจ: {date_th} {time_th}",
-        f"สแกนทั้งหมด: {total_scanned:,} / {MAX_PAGES_TO_SCAN:,} หน้า",
-        f"• อันตรายร้ายแรง (เข้าถึงได้): {crit_count} จุด",
-        f"• ซ่อน/หลังบ้าน: {back_count} จุด",
+        "เว็บไซต์เป้าหมาย: www.anamai.moph.go.th",
+        f"วันและเวลาตรวจสอบ: {date_th} เวลา {time_th}",
+        f"จำนวนหน้าที่ตรวจสอบ: {total_scanned:,} / {MAX_PAGES_TO_SCAN:,} หน้า",
+        "",
+        status_title,
+        f"- ความเสี่ยงระดับสูง (แสดงผลหน้าเว็บไซต์): {crit_count} รายการ",
+        f"- รายการเฝ้าระวัง (ซ่อนในโค้ด/หลังบ้าน): {back_count} รายการ",
     ]
-
     if findings:
-        lines.append("")
-        lines.append(f"รายการที่ตรวจพบ (แสดงสูงสุด {min(len(findings), MAX_ISSUES_IN_LINE)} รายการ):")
+        plain_lines.append("")
+        plain_lines.append(f"รายการที่ตรวจพบ (แสดง {min(len(findings), MAX_ISSUES_IN_LINE)} จาก {len(findings)} รายการ):")
         for idx, item in enumerate(findings[:MAX_ISSUES_IN_LINE], start=1):
-            tag_icon = "🔴 อันตรายร้ายแรง" if item["alert_tier"] == "CRITICAL" else "🟡 ซ่อน/หลังบ้าน"
-            repeat_txt = f" (ซ้ำ {item['repeat_count']} หน้า)" if item.get("repeat_count", 1) > 1 else ""
-            lines.append(f"\n{idx}. [{tag_icon}]{repeat_txt}")
-            lines.append(f"หน้า: {item['page_title'][:80]}")
-            lines.append(f"URL: {item['page_url']}")
+            tier_txt = "ความเสี่ยงระดับสูง" if item["alert_tier"] == "CRITICAL" else "เฝ้าระวัง/หลังบ้าน"
+            plain_lines.append(f"{idx}. [{tier_txt}] {(item.get('page_title') or item['page_url'])[:80]}")
+            plain_lines.append(f"   หน้าเว็บ: {item['page_url']}")
             if item.get("target_link"):
-                lines.append(f"ปลายทาง: {item['target_link']}")
-            if item.get("zone"):
-                lines.append(f"โซน: {item['zone']}")
-            if item.get("landmark"):
-                lines.append(f"พิกัด: {item['landmark'][:80]}")
-
+                plain_lines.append(f"   ปลายทาง: {item['target_link']}")
         if len(findings) > MAX_ISSUES_IN_LINE:
-            lines.append(
-                f"\n...และอีก {len(findings) - MAX_ISSUES_IN_LINE} รายการ กรุณาดูรายละเอียดทั้งหมดในอีเมลแจ้งเตือน"
+            plain_lines.append(
+                f"หมายเหตุ: มีอีก {len(findings) - MAX_ISSUES_IN_LINE} รายการ โปรดตรวจสอบรายละเอียดฉบับเต็มทางอีเมล"
             )
     else:
-        lines.append("\nไม่พบปุ่มกดหรือลิงก์ที่ปลายทางเชื่อมไปเว็บพนันทั้งหน้าบ้านและหลังบ้านครับ")
+        plain_lines.append("")
+        plain_lines.append(
+            "ผลการประเมิน: ไม่พบลิงก์หรือปุ่มเชื่อมโยงที่นำไปสู่เว็บไซต์การพนัน ทั้งในส่วนแสดงผลหน้าเว็บไซต์และโค้ดระบบหลังบ้าน"
+        )
 
-    return "\n".join(lines)[:4900]
+    def _info_row(label: str, value: str) -> dict:
+        return {
+            "type": "box",
+            "layout": "horizontal",
+            "contents": [
+                {"type": "text", "text": label or "-", "size": "xs", "color": "#64748B", "flex": 4},
+                {
+                    "type": "text",
+                    "text": value or "-",
+                    "size": "xs",
+                    "color": "#0F172A",
+                    "weight": "bold",
+                    "align": "end",
+                    "flex": 6,
+                    "wrap": True,
+                },
+            ],
+        }
+
+    body_contents = [
+        {
+            "type": "box",
+            "layout": "vertical",
+            "backgroundColor": status_bg,
+            "borderColor": status_border,
+            "borderWidth": "1px",
+            "cornerRadius": "8px",
+            "paddingAll": "10px",
+            "contents": [
+                {
+                    "type": "text",
+                    "text": status_title,
+                    "color": status_fg,
+                    "size": "sm",
+                    "weight": "bold",
+                    "wrap": True,
+                }
+            ],
+        },
+        {
+            "type": "box",
+            "layout": "vertical",
+            "spacing": "sm",
+            "margin": "md",
+            "contents": [
+                _info_row("เว็บไซต์เป้าหมาย", "www.anamai.moph.go.th"),
+                _info_row("วันและเวลาตรวจ", f"{date_th} {time_th}"),
+                _info_row("ขอบเขตที่สแกน", f"{total_scanned:,} / {MAX_PAGES_TO_SCAN:,} หน้า"),
+            ],
+        },
+        {"type": "separator", "margin": "md", "color": "#E2E8F0"},
+        {
+            "type": "box",
+            "layout": "horizontal",
+            "spacing": "sm",
+            "margin": "md",
+            "contents": [
+                {
+                    "type": "box",
+                    "layout": "vertical",
+                    "flex": 1,
+                    "backgroundColor": "#FEF2F2" if crit_count > 0 else "#F8FAFC",
+                    "borderColor": "#FECACA" if crit_count > 0 else "#E2E8F0",
+                    "borderWidth": "1px",
+                    "cornerRadius": "8px",
+                    "paddingAll": "10px",
+                    "contents": [
+                        {
+                            "type": "text",
+                            "text": "ความเสี่ยงระดับสูง",
+                            "size": "xxs",
+                            "color": "#475569",
+                            "align": "center",
+                        },
+                        {
+                            "type": "text",
+                            "text": f"{crit_count} รายการ",
+                            "size": "md",
+                            "weight": "bold",
+                            "color": "#B91C1C" if crit_count > 0 else "#065F46",
+                            "align": "center",
+                            "margin": "xs",
+                        },
+                    ],
+                },
+                {
+                    "type": "box",
+                    "layout": "vertical",
+                    "flex": 1,
+                    "backgroundColor": "#FFFBEB" if back_count > 0 else "#F8FAFC",
+                    "borderColor": "#FDE68A" if back_count > 0 else "#E2E8F0",
+                    "borderWidth": "1px",
+                    "cornerRadius": "8px",
+                    "paddingAll": "10px",
+                    "contents": [
+                        {
+                            "type": "text",
+                            "text": "ซ่อนในโค้ด/หลังบ้าน",
+                            "size": "xxs",
+                            "color": "#475569",
+                            "align": "center",
+                        },
+                        {
+                            "type": "text",
+                            "text": f"{back_count} รายการ",
+                            "size": "md",
+                            "weight": "bold",
+                            "color": "#B45309" if back_count > 0 else "#065F46",
+                            "align": "center",
+                            "margin": "xs",
+                        },
+                    ],
+                },
+            ],
+        },
+    ]
+
+    if all_good:
+        body_contents.append(
+            {
+                "type": "text",
+                "text": "ไม่พบลิงก์หรือปุ่มเชื่อมโยงที่นำไปสู่เว็บไซต์การพนัน ทั้งในส่วนแสดงผลหน้าเว็บไซต์และโค้ดระบบหลังบ้าน",
+                "size": "xs",
+                "color": "#334155",
+                "wrap": True,
+                "margin": "md",
+            }
+        )
+    else:
+        max_flex_items = 5
+        body_contents.append({"type": "separator", "margin": "md", "color": "#E2E8F0"})
+        body_contents.append(
+            {
+                "type": "text",
+                "text": f"รายการที่ตรวจพบ (แสดง {min(len(findings), max_flex_items)} จาก {len(findings)} รายการ)",
+                "size": "xs",
+                "weight": "bold",
+                "color": "#0F172A",
+                "margin": "md",
+            }
+        )
+        for idx, item in enumerate(findings[:max_flex_items], start=1):
+            is_crit = item["alert_tier"] == "CRITICAL"
+            tier_txt = "ความเสี่ยงระดับสูง" if is_crit else "เฝ้าระวัง/หลังบ้าน"
+            title_txt = (item.get("page_title") or item["page_url"] or "-")[:70]
+            item_contents = [
+                {
+                    "type": "text",
+                    "text": f"{idx}. [{tier_txt}] {title_txt}",
+                    "size": "xs",
+                    "weight": "bold",
+                    "color": "#991B1B" if is_crit else "#92400E",
+                    "wrap": True,
+                },
+                {
+                    "type": "text",
+                    "text": f"หน้าเว็บ: {item['page_url']}",
+                    "size": "xxs",
+                    "color": "#475569",
+                    "wrap": True,
+                    "margin": "xs",
+                },
+            ]
+            if item.get("target_link"):
+                item_contents.append(
+                    {
+                        "type": "text",
+                        "text": f"ปลายทาง: {item['target_link']}",
+                        "size": "xxs",
+                        "color": "#B91C1C" if is_crit else "#B45309",
+                        "wrap": True,
+                        "margin": "xs",
+                    }
+                )
+            body_contents.append(
+                {
+                    "type": "box",
+                    "layout": "vertical",
+                    "backgroundColor": "#F8FAFC",
+                    "borderColor": "#E2E8F0",
+                    "borderWidth": "1px",
+                    "cornerRadius": "6px",
+                    "paddingAll": "8px",
+                    "margin": "sm",
+                    "contents": item_contents,
+                }
+            )
+        if len(findings) > max_flex_items:
+            body_contents.append(
+                {
+                    "type": "text",
+                    "text": f"มีรายการเพิ่มเติมอีก {len(findings) - max_flex_items} รายการ โปรดตรวจสอบรายละเอียดฉบับเต็มทางอีเมล",
+                    "size": "xxs",
+                    "color": "#64748B",
+                    "wrap": True,
+                    "margin": "sm",
+                }
+            )
+
+    flex_message = {
+        "type": "flex",
+        "altText": alt_text[:390],
+        "contents": {
+            "type": "bubble",
+            "size": "mega",
+            "header": {
+                "type": "box",
+                "layout": "vertical",
+                "backgroundColor": header_bg,
+                "paddingAll": "16px",
+                "contents": [
+                    {
+                        "type": "text",
+                        "text": ORG_FULL_NAME,
+                        "color": "#D1FAE5" if all_good else "#FEE2E2",
+                        "size": "xs",
+                        "weight": "bold",
+                    },
+                    {
+                        "type": "text",
+                        "text": "รายงานผลการตรวจสอบความปลอดภัยเว็บไซต์",
+                        "color": "#FFFFFF",
+                        "size": "md",
+                        "weight": "bold",
+                        "margin": "xs",
+                        "wrap": True,
+                    },
+                ],
+            },
+            "body": {
+                "type": "box",
+                "layout": "vertical",
+                "paddingAll": "16px",
+                "contents": body_contents,
+            },
+            "footer": {
+                "type": "box",
+                "layout": "vertical",
+                "spacing": "sm",
+                "paddingAll": "12px",
+                "backgroundColor": "#F8FAFC",
+                "contents": [
+                    {
+                        "type": "button",
+                        "style": "primary",
+                        "color": "#006B42",
+                        "height": "sm",
+                        "action": {
+                            "type": "uri",
+                            "label": "เปิดเว็บไซต์กรมอนามัย",
+                            "uri": TARGET_ROOT_URL,
+                        },
+                    },
+                    {
+                        "type": "text",
+                        "text": "ระบบเฝ้าระวังและตรวจสอบลิงก์อัตโนมัติ • กรมอนามัย",
+                        "size": "xxs",
+                        "color": "#94A3B8",
+                        "align": "center",
+                    },
+                ],
+            },
+        },
+    }
+
+    return {
+        "flex": flex_message,
+        "plain": "\n".join(plain_lines)[:4900],
+    }
 
 
-def send_line_alert(message: str) -> bool:
+def send_line_alert(message) -> bool:
     token = (os.environ.get("LINE_CHANNEL_ACCESS_TOKEN") or "").strip()
     target_id = (os.environ.get("LINE_TARGET_ID") or "").strip()
 
@@ -2053,22 +2328,37 @@ def send_line_alert(message: str) -> bool:
         "Content-Type": "application/json",
         "Authorization": f"Bearer {token}",
     }
-    payload = {
-        "to": target_id,
-        "messages": [
-            {
-                "type": "text",
-                "text": message[:4900],
-            }
-        ],
-    }
+
+    if isinstance(message, dict) and "flex" in message:
+        messages_payload = [message["flex"]]
+        fallback_text = message.get("plain", "")
+    else:
+        messages_payload = [{"type": "text", "text": str(message)[:4900]}]
+        fallback_text = ""
 
     try:
-        resp = requests.post(url, headers=headers, json=payload, timeout=15)
+        resp = requests.post(
+            url,
+            headers=headers,
+            json={"to": target_id, "messages": messages_payload},
+            timeout=15,
+        )
         if resp.status_code == 200:
             print("ส่งแจ้งเตือนเข้า LINE สำเร็จ (HTTP 200)", flush=True)
             return True
-        print(f"ส่งแจ้งเตือนเข้า LINE ไม่สำเร็จ (HTTP {resp.status_code}): {resp.text}", flush=True)
+
+        print(f"ส่งการ์ด LINE ไม่สำเร็จ (HTTP {resp.status_code}): {resp.text}", flush=True)
+        if fallback_text:
+            resp_fb = requests.post(
+                url,
+                headers=headers,
+                json={"to": target_id, "messages": [{"type": "text", "text": fallback_text[:4900]}]},
+                timeout=15,
+            )
+            if resp_fb.status_code == 200:
+                print("ส่งแจ้งเตือนเข้า LINE แบบข้อความสำรองสำเร็จ (HTTP 200)", flush=True)
+                return True
+            print(f"ส่งข้อความสำรอง LINE ไม่สำเร็จ (HTTP {resp_fb.status_code}): {resp_fb.text}", flush=True)
         return False
     except Exception as exc:
         print(f"เกิดข้อผิดพลาดขณะส่ง LINE: {exc}", flush=True)
