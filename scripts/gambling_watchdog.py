@@ -37,6 +37,10 @@ ORG_FULL_NAME = "กรมอนามัย กระทรวงสาธา�
 # True = ส่งอีเมลเฉพาะตอนพบจุดต้องสงสัย | False = ส่งรายงานสรุปทุก 08.00 และ 17.00 น.
 SEND_EMAIL_ONLY_WHEN_FOUND = True
 
+# True = ส่ง LINE เฉพาะตอนพบจุดต้องสงสัย | False = ส่ง LINE สรุปทุกรอบ (ปรับเป็น False ชั่วคราวตอนทดสอบได้)
+SEND_LINE_ONLY_WHEN_FOUND = True
+MAX_ISSUES_IN_LINE = 10
+
 # ล็อกเฉพาะกรมอนามัยหลัก ตั้งลิมิตสูงสุด 3,000 หน้า
 MAX_CRAWL_DEPTH = 6
 MAX_PAGES_TO_SCAN = 3000
@@ -1984,6 +1988,93 @@ def send_alert_email(subject: str, plain_body: str, html_body: str, inline_asset
         server.send_message(msg)
 
 
+def build_line_message(date_th: str, time_th: str, total_scanned: int, findings: list) -> str:
+    crit_items = [f for f in findings if f["alert_tier"] == "CRITICAL"]
+    back_items = [f for f in findings if f["alert_tier"] != "CRITICAL"]
+    crit_count = len(crit_items)
+    back_count = len(back_items)
+
+    if crit_count > 0:
+        header = f"🚨 แจ้งเตือนด่วน! พบจุดอันตรายร้ายแรง {crit_count} จุด"
+    elif back_count > 0:
+        header = f"⚠️ พบจุดซ่อน/หลังบ้าน {back_count} จุด (ไม่อันตรายหน้าเว็บ)"
+    else:
+        header = "✅ ปลอดภัย! ไม่พบลิงก์เว็บพนัน"
+
+    lines = [
+        header,
+        f"หน่วยงาน: {ORG_FULL_NAME}",
+        "เว็บที่ตรวจ: www.anamai.moph.go.th",
+        f"เวลาตรวจ: {date_th} {time_th}",
+        f"สแกนทั้งหมด: {total_scanned:,} / {MAX_PAGES_TO_SCAN:,} หน้า",
+        f"• อันตรายร้ายแรง (เข้าถึงได้): {crit_count} จุด",
+        f"• ซ่อน/หลังบ้าน: {back_count} จุด",
+    ]
+
+    if findings:
+        lines.append("")
+        lines.append(f"รายการที่ตรวจพบ (แสดงสูงสุด {min(len(findings), MAX_ISSUES_IN_LINE)} รายการ):")
+        for idx, item in enumerate(findings[:MAX_ISSUES_IN_LINE], start=1):
+            tag_icon = "🔴 อันตรายร้ายแรง" if item["alert_tier"] == "CRITICAL" else "🟡 ซ่อน/หลังบ้าน"
+            repeat_txt = f" (ซ้ำ {item['repeat_count']} หน้า)" if item.get("repeat_count", 1) > 1 else ""
+            lines.append(f"\n{idx}. [{tag_icon}]{repeat_txt}")
+            lines.append(f"หน้า: {item['page_title'][:80]}")
+            lines.append(f"URL: {item['page_url']}")
+            if item.get("target_link"):
+                lines.append(f"ปลายทาง: {item['target_link']}")
+            if item.get("zone"):
+                lines.append(f"โซน: {item['zone']}")
+            if item.get("landmark"):
+                lines.append(f"พิกัด: {item['landmark'][:80]}")
+
+        if len(findings) > MAX_ISSUES_IN_LINE:
+            lines.append(
+                f"\n...และอีก {len(findings) - MAX_ISSUES_IN_LINE} รายการ กรุณาดูรายละเอียดทั้งหมดในอีเมลแจ้งเตือน"
+            )
+    else:
+        lines.append("\nไม่พบปุ่มกดหรือลิงก์ที่ปลายทางเชื่อมไปเว็บพนันทั้งหน้าบ้านและหลังบ้านครับ")
+
+    return "\n".join(lines)[:4900]
+
+
+def send_line_alert(message: str) -> bool:
+    token = (os.environ.get("LINE_CHANNEL_ACCESS_TOKEN") or "").strip()
+    target_id = (os.environ.get("LINE_TARGET_ID") or "").strip()
+
+    if not token or not target_id:
+        print(
+            "ข้ามการส่ง LINE: ยังไม่ได้ตั้งค่า LINE_CHANNEL_ACCESS_TOKEN หรือ LINE_TARGET_ID",
+            flush=True,
+        )
+        return False
+
+    url = "https://api.line.me/v2/bot/message/push"
+    headers = {
+        "Content-Type": "application/json",
+        "Authorization": f"Bearer {token}",
+    }
+    payload = {
+        "to": target_id,
+        "messages": [
+            {
+                "type": "text",
+                "text": message[:4900],
+            }
+        ],
+    }
+
+    try:
+        resp = requests.post(url, headers=headers, json=payload, timeout=15)
+        if resp.status_code == 200:
+            print("ส่งแจ้งเตือนเข้า LINE สำเร็จ (HTTP 200)", flush=True)
+            return True
+        print(f"ส่งแจ้งเตือนเข้า LINE ไม่สำเร็จ (HTTP {resp.status_code}): {resp.text}", flush=True)
+        return False
+    except Exception as exc:
+        print(f"เกิดข้อผิดพลาดขณะส่ง LINE: {exc}", flush=True)
+        return False
+
+
 def main():
     session = create_session()
     logo_info = resolve_email_logo(session)
@@ -2064,64 +2155,74 @@ def main():
     back_count = sum(1 for f in grouped_findings if f["alert_tier"] != "CRITICAL")
     total_alerts = len(grouped_findings)
 
-    if SEND_EMAIL_ONLY_WHEN_FOUND and total_alerts == 0:
-        print("ไม่พบปุ่มกดหรือลิงก์ที่ปลายทางเชื่อมไปเว็บพนัน (ไม่ส่งอีเมล)", flush=True)
+    should_send_email = (not SEND_EMAIL_ONLY_WHEN_FOUND) or (total_alerts > 0)
+    should_send_line = (not SEND_LINE_ONLY_WHEN_FOUND) or (total_alerts > 0)
+
+    if not should_send_email and not should_send_line:
+        print("ไม่พบปุ่มกดหรือลิงก์ที่ปลายทางเชื่อมไปเว็บพนัน (ไม่ส่งอีเมลและไม่ส่ง LINE)", flush=True)
         return
 
     now_th = datetime.now(TH_TZ)
     date_th, time_th = format_thai_datetime(now_th)
-    clean_pages = max(0, len(scanned_urls) - len(affected_urls))
-    clean_pct = round((clean_pages / len(scanned_urls)) * 100, 1) if scanned_urls else 100.0
 
-    assets_to_publish = {}
-    hud_bytes = generate_security_hud_gif(
-        clean_pct=clean_pct,
-        critical_count=crit_count,
-        backend_count=back_count,
-        clean_pages=clean_pages,
-        total_scanned=len(scanned_urls),
-    )
-    if hud_bytes:
-        assets_to_publish["security_hud.gif"] = hud_bytes
+    if should_send_line:
+        line_msg = build_line_message(date_th, time_th, len(scanned_urls), grouped_findings)
+        send_line_alert(line_msg)
 
-    logo_filename = logo_info.get("filename", "")
-    if logo_info.get("mode") == "bytes" and logo_info.get("bytes") and logo_filename:
-        assets_to_publish[logo_filename] = logo_info["bytes"]
+    if should_send_email:
+        clean_pages = max(0, len(scanned_urls) - len(affected_urls))
+        clean_pct = round((clean_pages / len(scanned_urls)) * 100, 1) if scanned_urls else 100.0
 
-    hosted_urls = publish_assets_to_github_branch(assets_to_publish)
+        assets_to_publish = {}
+        hud_bytes = generate_security_hud_gif(
+            clean_pct=clean_pct,
+            critical_count=crit_count,
+            backend_count=back_count,
+            clean_pages=clean_pages,
+            total_scanned=len(scanned_urls),
+        )
+        if hud_bytes:
+            assets_to_publish["security_hud.gif"] = hud_bytes
 
-    logo_src = hosted_urls.get(logo_filename) or logo_info.get("fallback_url") or (
-        f"cid:{logo_filename.rsplit('.', 1)[0]}" if logo_filename in assets_to_publish else ""
-    )
-    hud_gif_src = hosted_urls.get("security_hud.gif") or (
-        "cid:security_hud" if "security_hud.gif" in assets_to_publish else ""
-    )
+        logo_filename = logo_info.get("filename", "")
+        if logo_info.get("mode") == "bytes" and logo_info.get("bytes") and logo_filename:
+            assets_to_publish[logo_filename] = logo_info["bytes"]
 
-    cid_assets = {
-        fname: payload
-        for fname, payload in assets_to_publish.items()
-        if fname not in hosted_urls
-    }
+        hosted_urls = publish_assets_to_github_branch(assets_to_publish)
 
-    if crit_count > 0:
-        subject = f"[อันตรายร้ายแรง! พบ {crit_count} จุดเข้าถึงได้ | ซ่อนหลังบ้าน {back_count} จุด] กรมอนามัย ({date_th} {time_th})"
-    elif back_count > 0:
-        subject = f"[พบเว็บพนัน-ไม่อันตราย {back_count} จุด (ซ่อน/พรางตา)] กรมอนามัย ({date_th} {time_th})"
-    else:
-        subject = f"[ปลอดภัย] ตรวจปุ่มและลิงก์ กรมอนามัย {len(scanned_urls):,} หน้า ({date_th} {time_th})"
+        logo_src = hosted_urls.get(logo_filename) or logo_info.get("fallback_url") or (
+            f"cid:{logo_filename.rsplit('.', 1)[0]}" if logo_filename in assets_to_publish else ""
+        )
+        hud_gif_src = hosted_urls.get("security_hud.gif") or (
+            "cid:security_hud" if "security_hud.gif" in assets_to_publish else ""
+        )
 
-    plain_body = build_email_plain(date_th, time_th, len(scanned_urls), grouped_findings)
-    html_body = build_email_html(
-        date_th=date_th,
-        time_th=time_th,
-        total_scanned=len(scanned_urls),
-        affected_page_count=len(affected_urls),
-        findings=grouped_findings,
-        logo_src=logo_src,
-        hud_gif_src=hud_gif_src,
-    )
+        cid_assets = {
+            fname: payload
+            for fname, payload in assets_to_publish.items()
+            if fname not in hosted_urls
+        }
 
-    send_alert_email(subject, plain_body, html_body, inline_assets=cid_assets)
+        if crit_count > 0:
+            subject = f"[อันตรายร้ายแรง! พบ {crit_count} จุดเข้าถึงได้ | ซ่อนหลังบ้าน {back_count} จุด] กรมอนามัย ({date_th} {time_th})"
+        elif back_count > 0:
+            subject = f"[พบเว็บพนัน-ไม่อันตราย {back_count} จุด (ซ่อน/พรางตา)] กรมอนามัย ({date_th} {time_th})"
+        else:
+            subject = f"[ปลอดภัย] ตรวจปุ่มและลิงก์ กรมอนามัย {len(scanned_urls):,} หน้า ({date_th} {time_th})"
+
+        plain_body = build_email_plain(date_th, time_th, len(scanned_urls), grouped_findings)
+        html_body = build_email_html(
+            date_th=date_th,
+            time_th=time_th,
+            total_scanned=len(scanned_urls),
+            affected_page_count=len(affected_urls),
+            findings=grouped_findings,
+            logo_src=logo_src,
+            hud_gif_src=hud_gif_src,
+        )
+
+        send_alert_email(subject, plain_body, html_body, inline_assets=cid_assets)
+
     print(
         f"เสร็จสมบูรณ์! สแกน {len(scanned_urls):,} หน้า | อันตรายร้ายแรง: {crit_count} จุด | ซ่อน/หลังบ้าน: {back_count} จุด",
         flush=True,
