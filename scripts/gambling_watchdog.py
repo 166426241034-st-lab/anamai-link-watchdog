@@ -53,7 +53,6 @@ REQUEST_TIMEOUT = (6, 12)
 
 # โลโก้ (ใช้ลิงก์เดียวกันทั้งในอีเมลและการ์ดแจ้งเตือน LINE)
 CUSTOM_LOGO_URL = "https://i.postimg.cc/Njp510Cj/Gemini-Generated-Image-eu6fm9eu6fm9eu6f.jpg"
-LINE_LOGO_URL = CUSTOM_LOGO_URL
 LOGO_SIZE_PX = 84
 ENABLE_ANIMATED_HUD_GIF = True
 HOST_GIFS_ON_GITHUB_BRANCH = True
@@ -2000,7 +1999,13 @@ def _safe_line_uri(url: str) -> str:
     return rebuilt if len(rebuilt) <= 1000 else TARGET_ROOT_URL
 
 
-def build_line_message(date_th: str, time_th: str, total_scanned: int, findings: list) -> dict:
+def build_line_message(
+    date_th: str,
+    time_th: str,
+    total_scanned: int,
+    findings: list,
+    logo_url: str = "",
+) -> dict:
     crit_items = [f for f in findings if f["alert_tier"] == "CRITICAL"]
     back_items = [f for f in findings if f["alert_tier"] != "CRITICAL"]
     crit_count = len(crit_items)
@@ -2057,19 +2062,19 @@ def build_line_message(date_th: str, time_th: str, total_scanned: int, findings:
         )
 
     header_contents = []
-    line_logo_uri = _safe_line_uri(LINE_LOGO_URL) if (LINE_LOGO_URL or "").strip() else ""
+    chosen_logo = (logo_url or CUSTOM_LOGO_URL or "").strip()
+    line_logo_uri = _safe_line_uri(chosen_logo) if chosen_logo else ""
     if line_logo_uri and line_logo_uri != TARGET_ROOT_URL:
         header_contents.append(
             {
                 "type": "box",
                 "layout": "vertical",
-                "width": "50px",
-                "height": "50px",
-                "cornerRadius": "25px",
+                "width": "52px",
+                "height": "52px",
+                "cornerRadius": "26px",
                 "backgroundColor": "#FFFFFF",
                 "borderColor": "#A7F3D0",
                 "borderWidth": "2px",
-                "paddingAll": "2px",
                 "flex": 0,
                 "contents": [
                     {
@@ -2100,7 +2105,7 @@ def build_line_message(date_th: str, time_th: str, total_scanned: int, findings:
                 },
                 {
                     "type": "text",
-                    "text": "รายงานผลการตรวจสอบความปลอดภัยเว็บไซต์",
+                    "text": "รายงานผลการตรวจสอบ\nความปลอดภัยเว็บไซต์",
                     "color": "#FFFFFF",
                     "size": "sm",
                     "weight": "bold",
@@ -2547,15 +2552,11 @@ def main():
     now_th = datetime.now(TH_TZ)
     date_th, time_th = format_thai_datetime(now_th)
 
-    if should_send_line:
-        line_msg = build_line_message(date_th, time_th, len(scanned_urls), grouped_findings)
-        send_line_alert(line_msg)
+    clean_pages = max(0, len(scanned_urls) - len(affected_urls))
+    clean_pct = round((clean_pages / len(scanned_urls)) * 100, 1) if scanned_urls else 100.0
 
+    assets_to_publish = {}
     if should_send_email:
-        clean_pages = max(0, len(scanned_urls) - len(affected_urls))
-        clean_pct = round((clean_pages / len(scanned_urls)) * 100, 1) if scanned_urls else 100.0
-
-        assets_to_publish = {}
         hud_bytes = generate_security_hud_gif(
             clean_pct=clean_pct,
             critical_count=crit_count,
@@ -2566,13 +2567,25 @@ def main():
         if hud_bytes:
             assets_to_publish["security_hud.gif"] = hud_bytes
 
-        logo_filename = logo_info.get("filename", "")
-        if logo_info.get("mode") == "bytes" and logo_info.get("bytes") and logo_filename:
-            assets_to_publish[logo_filename] = logo_info["bytes"]
+    logo_filename = logo_info.get("filename", "")
+    if logo_info.get("mode") == "bytes" and logo_info.get("bytes") and logo_filename:
+        assets_to_publish[logo_filename] = logo_info["bytes"]
 
-        hosted_urls = publish_assets_to_github_branch(assets_to_publish)
+    hosted_urls = publish_assets_to_github_branch(assets_to_publish)
+    public_logo_url = hosted_urls.get(logo_filename) or logo_info.get("fallback_url") or ""
 
-        logo_src = hosted_urls.get(logo_filename) or logo_info.get("fallback_url") or (
+    if should_send_line:
+        line_msg = build_line_message(
+            date_th,
+            time_th,
+            len(scanned_urls),
+            grouped_findings,
+            logo_url=public_logo_url,
+        )
+        send_line_alert(line_msg)
+
+    if should_send_email:
+        logo_src = public_logo_url or (
             f"cid:{logo_filename.rsplit('.', 1)[0]}" if logo_filename in assets_to_publish else ""
         )
         hud_gif_src = hosted_urls.get("security_hud.gif") or (
