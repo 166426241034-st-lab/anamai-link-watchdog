@@ -35,7 +35,7 @@ ORG_FULL_NAME = "กรมอนามัย กระทรวงสาธา�
 MAIN_PORTAL_URL = "https://www.anamai.moph.go.th/th/"
 
 # True = ส่งอีเมลเฉพาะตอนพบจุดต้องสงสัย | False = ส่งรายงานสรุปทุกรอบ (เช่น 08.00 และ 17.00 น.)
-SEND_EMAIL_ONLY_WHEN_FOUND = False
+SEND_EMAIL_ONLY_WHEN_FOUND = True
 
 # True = ส่ง LINE เฉพาะตอนพบจุดต้องสงสัย | False = ส่ง LINE สรุปทุกรอบ
 SEND_LINE_ONLY_WHEN_FOUND = False
