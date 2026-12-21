@@ -35,10 +35,10 @@ ALLOWED_MAIN_HOSTS = ("www.anamai.moph.go.th", "anamai.moph.go.th")
 ORG_FULL_NAME = "กรมอนามัย กระทรวงสาธารณสุข"
 
 # True = ส่งอีเมลเฉพาะตอนพบจุดต้องสงสัย | False = ส่งรายงานสรุปทุก 08.00 และ 17.00 น.
-SEND_EMAIL_ONLY_WHEN_FOUND = True
+SEND_EMAIL_ONLY_WHEN_FOUND = False
 
 # True = ส่ง LINE เฉพาะตอนพบจุดต้องสงสัย | False = ส่ง LINE สรุปทุกรอบ (ปรับเป็น False ชั่วคราวตอนทดสอบการ์ดได้)
-SEND_LINE_ONLY_WHEN_FOUND = True
+SEND_LINE_ONLY_WHEN_FOUND = False
 MAX_ISSUES_IN_LINE = 10
 
 # ล็อกเฉพาะกรมอนามัยหลัก ตั้งลิมิตสูงสุด 3,000 หน้า
