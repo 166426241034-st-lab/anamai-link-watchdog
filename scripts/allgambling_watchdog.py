@@ -35,16 +35,16 @@ ORG_FULL_NAME = "กรมอนามัย กระทรวงสาธา�
 MAIN_PORTAL_URL = "https://www.anamai.moph.go.th/th/"
 
 # True = ส่งอีเมลเฉพาะตอนพบจุดต้องสงสัย | False = ส่งรายงานสรุปทุกรอบ (เช่น 08.00 และ 17.00 น.)
-SEND_EMAIL_ONLY_WHEN_FOUND = True
+SEND_EMAIL_ONLY_WHEN_FOUND = False
 
 # True = ส่ง LINE เฉพาะตอนพบจุดต้องสงสัย | False = ส่ง LINE สรุปทุกรอบ
 SEND_LINE_ONLY_WHEN_FOUND = False
 MAX_ISSUES_IN_LINE = 10
 
-# โควตาการสแกนแบบที่ 1 (รวมทุกหน่วยงานในสคริปต์เดียว เพื่อคุมเวลารันบน GitHub Actions)
-MAX_CRAWL_DEPTH = 4
-MAX_PAGES_MAIN_SITE = 500          # โควตาสำหรับเว็บหลัก www.anamai.moph.go.th
-MAX_PAGES_PER_SITE = 150           # โควตาเริ่มต้นสำหรับแต่ละหน่วยงานย่อย (42 แห่ง)
+# ตั้งค่าแบบไม่จำกัดหน้าและไม่จำกัดความลึก (ใส่ None = ไม่จำกัด | หรือใส่ตัวเลขหากต้องการจำกัดภายหลัง)
+MAX_CRAWL_DEPTH = None             # None = ไม่จำกัดความลึกการไต่ลิงก์
+MAX_PAGES_MAIN_SITE = None         # None = ไม่จำกัดหน้าสำหรับเว็บหลัก www.anamai.moph.go.th
+MAX_PAGES_PER_SITE = None          # None = ไม่จำกัดหน้าสำหรับหน่วยงานย่อยทั้ง 42 แห่ง
 MAX_CLOAKING_CHECK_PER_SITE = 3    # จำนวนหน้าสุ่มตรวจ Mobile/Google Redirect ต่อเว็บ
 MAX_ISSUES_IN_EMAIL = 80
 
@@ -1019,7 +1019,7 @@ def inspect_single_page(session, page_info: dict, site: dict, allowed_hosts: tup
 
                 if is_site_url(full_href, allowed_hosts):
                     if (
-                        depth < MAX_CRAWL_DEPTH
+                        (MAX_CRAWL_DEPTH is None or depth < MAX_CRAWL_DEPTH)
                         and full_href not in seen_hrefs
                         and not is_binary_asset_url(full_href)
                     ):
@@ -1287,11 +1287,13 @@ def scan_single_site(session, site: dict, site_index: int, total_sites: int):
     site_name = site["name"]
     root_url = normalize_url(site["url"])
     allowed_hosts = get_site_allowed_hosts(site)
-    max_pages = int(site.get("max_pages") or MAX_PAGES_PER_SITE)
+    raw_max = site.get("max_pages", MAX_PAGES_PER_SITE)
+    max_pages = int(raw_max) if raw_max is not None and int(raw_max) > 0 else None
     root_host = (urlparse(root_url).hostname or "").lower()
 
+    limit_text = f"ลิมิต {max_pages:,} หน้า" if max_pages is not None else "ไม่จำกัดหน้า"
     print(
-        f"\n[{site_index}/{total_sites}] กำลังสแกน: {site_name} ({root_url}) | ลิมิต {max_pages:,} หน้า",
+        f"\n[{site_index}/{total_sites}] กำลังสแกน: {site_name} ({root_url}) | {limit_text}",
         flush=True,
     )
 
@@ -1328,7 +1330,9 @@ def scan_single_site(session, site: dict, site_index: int, total_sites: int):
     visited = {root_url}
     done_first = normalize_url(first_res.get("final_url") or root_url)
     visited.add(done_first)
-    scanned_urls = [done_first]
+    scanned_set = {done_first}
+    cloaking_candidates = [done_first]
+    last_logged_hundred = 0
 
     if first_res["findings"]:
         site_raw_findings.extend(first_res["findings"])
@@ -1343,12 +1347,12 @@ def scan_single_site(session, site: dict, site_index: int, total_sites: int):
             nxt["url"] = n_url
             queue.append(nxt)
 
-    while queue and len(scanned_urls) < max_pages:
+    while queue and (max_pages is None or len(scanned_set) < max_pages):
         batch = []
         while (
             queue
             and len(batch) < MAX_WORKERS
-            and (len(scanned_urls) + len(batch)) < max_pages
+            and (max_pages is None or (len(scanned_set) + len(batch)) < max_pages)
         ):
             batch.append(queue.popleft())
 
@@ -1362,8 +1366,10 @@ def scan_single_site(session, site: dict, site_index: int, total_sites: int):
                 res = fut.result()
                 done_url = normalize_url(res.get("final_url") or item["url"])
                 visited.add(done_url)
-                if done_url not in scanned_urls:
-                    scanned_urls.append(done_url)
+                if done_url not in scanned_set:
+                    scanned_set.add(done_url)
+                    if len(cloaking_candidates) < MAX_CLOAKING_CHECK_PER_SITE:
+                        cloaking_candidates.append(done_url)
 
                 if res["findings"]:
                     site_raw_findings.extend(res["findings"])
@@ -1375,21 +1381,27 @@ def scan_single_site(session, site: dict, site_index: int, total_sites: int):
 
                 for nxt in res["discovered_links"]:
                     n_url = normalize_url(nxt["url"])
-                    if n_url not in visited and (len(visited) < max_pages * 2):
+                    if n_url not in visited and (max_pages is None or len(visited) < max_pages * 2):
                         visited.add(n_url)
                         nxt["url"] = n_url
                         queue.append(nxt)
+
+        if (len(scanned_set) // 100) > last_logged_hundred:
+            last_logged_hundred = len(scanned_set) // 100
+            print(
+                f"  ... {site_name}: สแกนไปแล้ว {len(scanned_set):,} หน้า (คิวรอ {len(queue):,} หน้า)",
+                flush=True,
+            )
 
         if POLITE_DELAY_SEC > 0:
             time.sleep(POLITE_DELAY_SEC)
 
     # ตรวจ Mobile Google Redirect แบบสุ่มต่อเว็บ
-    cloaking_targets = scanned_urls[:MAX_CLOAKING_CHECK_PER_SITE]
-    if cloaking_targets:
-        with ThreadPoolExecutor(max_workers=min(3, len(cloaking_targets))) as executor:
+    if cloaking_candidates:
+        with ThreadPoolExecutor(max_workers=min(3, len(cloaking_candidates))) as executor:
             fut_cloak = {
                 executor.submit(check_cloaking_and_redirect, u, site, allowed_hosts): u
-                for u in cloaking_targets
+                for u in cloaking_candidates
             }
             for fut in as_completed(fut_cloak):
                 c_findings = fut.result()
@@ -1414,7 +1426,7 @@ def scan_single_site(session, site: dict, site_index: int, total_sites: int):
 
     elapsed = round(time.time() - start_ts, 1)
     print(
-        f"  [✓] เสร็จสิ้น {site_name}: {len(scanned_urls):,} หน้า | อันตรายร้ายแรง: {site_crit} | หลังบ้าน: {site_back} ({elapsed}s)",
+        f"  [✓] เสร็จสิ้น {site_name}: {len(scanned_set):,} หน้า | อันตรายร้ายแรง: {site_crit} | หลังบ้าน: {site_back} ({elapsed}s)",
         flush=True,
     )
 
@@ -1426,7 +1438,7 @@ def scan_single_site(session, site: dict, site_index: int, total_sites: int):
             "host": root_host,
             "status": site_status,
             "status_note": "",
-            "scanned_pages": len(scanned_urls),
+            "scanned_pages": len(scanned_set),
             "affected_pages": len(site_affected),
             "critical_count": site_crit,
             "backend_count": site_back,
@@ -2126,6 +2138,7 @@ def build_email_html(
 
     clean_pages = max(0, total_scanned - affected_page_count)
     clean_pct = round((clean_pages / total_scanned) * 100, 1) if total_scanned > 0 else 100.0
+    quota_subtext = f"เว็บละ ≤{MAX_PAGES_PER_SITE:,} หน้า" if MAX_PAGES_PER_SITE else "สแกนไม่จำกัดหน้า"
 
     if all_good:
         pill_bg, pill_border, pill_fg, pill_dot = "#ecfdf5", "#a7f3d0", "#065f46", "#059669"
@@ -2288,7 +2301,7 @@ def build_email_html(
                         <td align="center" style="padding:12px 6px;">
                           <div style="font-size:11.5px; font-weight:600; color:#475569; margin-bottom:4px;">หน้าที่สแกน</div>
                           <div style="font-family:Consolas,'Segoe UI',monospace; font-size:22px; font-weight:700; color:#0f172a;">{total_scanned:,}</div>
-                          <div style="font-size:10.5px; color:#64748b; margin-top:3px;">เว็บละ ≤{MAX_PAGES_PER_SITE} หน้า</div>
+                          <div style="font-size:10.5px; color:#64748b; margin-top:3px;">{quota_subtext}</div>
                         </td>
                       </tr>
                     </table>
@@ -2943,9 +2956,11 @@ def main():
     active_sites = [s for s in TARGET_SITES if s.get("enabled", True)]
     total_sites = len(active_sites)
 
+    main_quota_txt = f"≤{MAX_PAGES_MAIN_SITE:,} หน้า" if MAX_PAGES_MAIN_SITE else "ไม่จำกัดหน้า"
+    sub_quota_txt = f"≤{MAX_PAGES_PER_SITE:,} หน้า" if MAX_PAGES_PER_SITE else "ไม่จำกัดหน้า"
     print(
         f"เริ่มสแกนครบทุกหน่วยงานในสังกัดกรมอนามัย จำนวน {total_sites} เว็บไซต์ "
-        f"(เว็บหลัก ≤{MAX_PAGES_MAIN_SITE} หน้า / หน่วยงานย่อย ≤{MAX_PAGES_PER_SITE} หน้า)",
+        f"(เว็บหลัก {main_quota_txt} / หน่วยงานย่อย {sub_quota_txt})",
         flush=True,
     )
 
