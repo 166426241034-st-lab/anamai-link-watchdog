@@ -1388,7 +1388,6 @@ def generate_security_hud_gif(
         total_frames = 10
         cx, cy = 88 * S, 85 * S
 
-        # ล็อกค่าจริงทุกเฟรม ไม่ลดเปอร์เซ็นต์หรือจำนวนแถบลง เพื่อไม่ให้ค้างเลขเพี้ยนตอนพรีวิว/แคปภาพ
         cur_pct = clean_pct
         cur_segs = target_segments
 
@@ -1868,7 +1867,7 @@ def build_email_html(
               <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="margin-top:16px; background:#f8fcfa; border:1px solid #e2f0e8; border-radius:10px;">
                 <tr>
                   <td style="padding:9px 13px; font-size:12.5px; color:#475569; line-height:1.5;">
-                    ขอบเขต: <strong style="color:#065f46;">www.anamai.moph.go.th (กรมอนามัยหลักเท่านั้น • ลิมิต {MAX_PAGES_TO_SCAN:,} หน้า)</strong>
+                    ขอบเขต: <strong style="color:#065f46;">www.anamai.moph.go.th (กรมอนามัยหลักเท่านั้น)</strong>
                     &nbsp;&bull;&nbsp;
                     <span>{html.escape(date_th)} เวลา {html.escape(time_th)}</span>
                   </td>
@@ -2060,7 +2059,7 @@ def build_line_message(
         f"หน่วยงาน: {ORG_FULL_NAME}",
         "เว็บไซต์เป้าหมาย: www.anamai.moph.go.th",
         f"วันและเวลาตรวจสอบ: {date_th} เวลา {time_th}",
-        f"จำนวนหน้าที่ตรวจสอบ: {total_scanned:,} / {MAX_PAGES_TO_SCAN:,} หน้า",
+        f"จำนวนหน้าที่ตรวจสอบ: {total_scanned:,} หน้า",
         f"Integrity: {clean_pages:,}/{total_scanned:,} หน้า ({clean_pct:.1f}%)",
         "",
         status_title,
@@ -2207,7 +2206,7 @@ def build_line_message(
             "contents": [
                 _info_row("เว็บไซต์เป้าหมาย", "www.anamai.moph.go.th"),
                 _info_row("วันและเวลาตรวจ", f"{date_th} {time_th}"),
-                _info_row("ขอบเขตที่สแกน", f"{total_scanned:,} / {MAX_PAGES_TO_SCAN:,} หน้า"),
+                _info_row("จำนวนหน้าที่สแกน", f"{total_scanned:,} หน้า"),
                 _info_row("Integrity", f"{clean_pages:,}/{total_scanned:,} ({clean_pct:.1f}%)"),
             ],
         },
