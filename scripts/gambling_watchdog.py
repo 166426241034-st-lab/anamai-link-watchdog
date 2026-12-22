@@ -303,6 +303,18 @@ EXTERNAL_DEST_CACHE = {}
 EXTERNAL_CACHE_LOCK = threading.Lock()
 
 
+def compute_integrity_stats(total_scanned: int, affected_page_count: int):
+    total = max(0, int(total_scanned or 0))
+    affected = max(0, min(total, int(affected_page_count or 0)))
+    clean_pages = max(0, total - affected)
+    if total == 0:
+        return 0, 100.0
+    clean_pct = round((clean_pages / total) * 100.0, 1)
+    if affected > 0 and clean_pct >= 100.0:
+        clean_pct = 99.9
+    return clean_pages, clean_pct
+
+
 def create_session():
     session = requests.Session()
     adapter = HTTPAdapter(pool_connections=MAX_WORKERS * 2, pool_maxsize=MAX_WORKERS * 2)
@@ -1135,7 +1147,10 @@ def group_and_deduplicate_findings(raw_findings: list):
             order.append(sig)
         else:
             existing = grouped[sig]
-            normalized_all = [normalize_url(u) for u in (existing.get("all_pages") or existing.get("sample_pages") or [])]
+            normalized_all = [
+                normalize_url(u)
+                for u in (existing.get("all_pages") or existing.get("sample_pages") or [])
+            ]
             if clean_p not in normalized_all:
                 normalized_all.append(clean_p)
             existing["all_pages"] = normalized_all
@@ -1732,10 +1747,8 @@ def build_email_html(
     back_count = len(back_items)
     all_good = (crit_count == 0 and back_count == 0)
 
-    if clean_pages is None:
-        clean_pages = max(0, total_scanned - affected_page_count)
-    if clean_pct is None:
-        clean_pct = round((clean_pages / total_scanned) * 100, 1) if total_scanned > 0 else 100.0
+    if clean_pages is None or clean_pct is None:
+        clean_pages, clean_pct = compute_integrity_stats(total_scanned, affected_page_count)
 
     if all_good:
         pill_bg, pill_border, pill_fg, pill_dot = "#ecfdf5", "#a7f3d0", "#065f46", "#059669"
@@ -2016,12 +2029,22 @@ def build_line_message(
     findings: list,
     logo_url: str = "",
     hud_gif_url: str = "",
+    clean_pages: int = None,
+    clean_pct: float = None,
 ) -> dict:
     crit_items = [f for f in findings if f["alert_tier"] == "CRITICAL"]
     back_items = [f for f in findings if f["alert_tier"] != "CRITICAL"]
     crit_count = len(crit_items)
     back_count = len(back_items)
     all_good = (crit_count == 0 and back_count == 0)
+
+    if clean_pages is None or clean_pct is None:
+        affected_urls = {
+            normalize_url(u)
+            for f in findings
+            for u in ([f["page_url"]] + (f.get("all_pages") or f.get("sample_pages", [])))
+        }
+        clean_pages, clean_pct = compute_integrity_stats(total_scanned, len(affected_urls))
 
     header_bg = "#006B42"
     body_bg = "#F2FBF7"
@@ -2047,6 +2070,7 @@ def build_line_message(
         "เว็บไซต์เป้าหมาย: www.anamai.moph.go.th",
         f"วันและเวลาตรวจสอบ: {date_th} เวลา {time_th}",
         f"จำนวนหน้าที่ตรวจสอบ: {total_scanned:,} / {MAX_PAGES_TO_SCAN:,} หน้า",
+        f"Integrity: {clean_pages:,}/{total_scanned:,} หน้า ({clean_pct:.1f}%)",
         "",
         status_title,
         f"- ความเสี่ยงระดับสูง (แสดงผลหน้าเว็บไซต์): {crit_count} รายการ",
@@ -2193,6 +2217,7 @@ def build_line_message(
                 _info_row("เว็บไซต์เป้าหมาย", "www.anamai.moph.go.th"),
                 _info_row("วันและเวลาตรวจ", f"{date_th} {time_th}"),
                 _info_row("ขอบเขตที่สแกน", f"{total_scanned:,} / {MAX_PAGES_TO_SCAN:,} หน้า"),
+                _info_row("Integrity", f"{clean_pages:,}/{total_scanned:,} ({clean_pct:.1f}%)"),
             ],
         },
         {
@@ -2515,10 +2540,12 @@ def main():
                 all_raw_findings.extend(c_findings)
 
     grouped_findings = group_and_deduplicate_findings(all_raw_findings)
+    scanned_set = {normalize_url(u) for u in scanned_urls}
     affected_urls = {
         normalize_url(u)
         for f in grouped_findings
         for u in ([f["page_url"]] + (f.get("all_pages") or f.get("sample_pages", [])))
+        if normalize_url(u) in scanned_set
     }
 
     crit_count = sum(1 for f in grouped_findings if f["alert_tier"] == "CRITICAL")
@@ -2535,8 +2562,7 @@ def main():
     now_th = datetime.now(TH_TZ)
     date_th, time_th = format_thai_datetime(now_th)
 
-    clean_pages = max(0, len(scanned_urls) - len(affected_urls))
-    clean_pct = round((clean_pages / len(scanned_urls)) * 100, 1) if scanned_urls else 100.0
+    clean_pages, clean_pct = compute_integrity_stats(len(scanned_urls), len(affected_urls))
 
     assets_to_publish = {}
     if should_send_email or should_send_line:
@@ -2565,6 +2591,8 @@ def main():
             grouped_findings,
             logo_url=public_logo_url,
             hud_gif_url=hosted_urls.get("security_hud.gif", ""),
+            clean_pages=clean_pages,
+            clean_pct=clean_pct,
         )
         send_line_alert(line_msg)
 
@@ -2612,3 +2640,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+```[cite: 4]
