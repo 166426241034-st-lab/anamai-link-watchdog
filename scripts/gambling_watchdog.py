@@ -1385,10 +1385,12 @@ def generate_security_hud_gif(
 
         frames = []
         durations = []
-        build_steps = 10
-        idle_steps = 8
+        build_steps = 3
+        idle_steps = 10
         total_frames = build_steps + idle_steps
         cx, cy = 88 * S, 85 * S
+        start_pct = max(0.0, clean_pct - 12.0) if clean_pct >= 20.0 else 0.0
+        start_segs = max(0, target_segments - 3) if target_segments >= 4 else 0
 
         for f_idx in range(total_frames):
             img = Image.new("RGB", (W * S, H * S), white)
@@ -1405,8 +1407,8 @@ def generate_security_hud_gif(
             if f_idx < build_steps:
                 t = (f_idx + 1) / float(build_steps)
                 eased = 1.0 - ((1.0 - t) ** 2.2)
-                cur_pct = round(clean_pct * eased, 1)
-                cur_segs = int(round(target_segments * eased))
+                cur_pct = round(start_pct + (clean_pct - start_pct) * eased, 1)
+                cur_segs = int(round(start_segs + (target_segments - start_segs) * eased))
             else:
                 cur_pct = clean_pct
                 cur_segs = target_segments
@@ -1535,7 +1537,7 @@ def generate_security_hud_gif(
             out_img = img.resize((OUT_W, OUT_H), resample=_resample_lanczos())
             frames.append(_quantize_clean(out_img, colors=128))
             durations.append(
-                1600 if f_idx == total_frames - 1 else (120 if f_idx >= build_steps else 70)
+                4500 if f_idx == total_frames - 1 else (180 if f_idx >= build_steps else 50)
             )
 
         out = io.BytesIO()
