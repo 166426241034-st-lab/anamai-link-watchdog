@@ -8,7 +8,6 @@ import subprocess
 import tempfile
 import threading
 import time
-from collections import deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 from email.mime.image import MIMEImage
@@ -47,9 +46,11 @@ MAX_PAGES_TO_SCAN = 3000
 MAX_CLOAKING_CHECK_PAGES = 25
 MAX_ISSUES_IN_EMAIL = 60
 
-MAX_WORKERS = 10
-POLITE_DELAY_SEC = 0.05
-REQUEST_TIMEOUT = (6, 12)
+MAX_WORKERS = 6
+MAX_RETRIES = 3
+POLITE_DELAY_SEC = 0.08
+REQUEST_TIMEOUT = (8, 18)
+MAX_SITEMAP_CHILD_FILES = 20
 
 # โลโก้ (ใช้ลิงก์เดียวกันทั้งในอีเมลและการ์ดแจ้งเตือน LINE)
 CUSTOM_LOGO_URL = "https://i.postimg.cc/TYP8zfNv/i.jpg"
@@ -264,6 +265,8 @@ BINARY_SKIP_EXTENSIONS = (
     ".avi",
 )
 
+RETRYABLE_HTTP_STATUS = (429, 500, 502, 503, 504)
+
 DESKTOP_HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -429,7 +432,7 @@ def inspect_external_destination(session, ext_url: str):
     try:
         with session.get(
             ext_url,
-            timeout=(4, 8),
+            timeout=(5, 10),
             allow_redirects=True,
             stream=True,
         ) as resp:
@@ -784,7 +787,7 @@ def inspect_single_page(session, page_info: dict):
     if parent_url:
         req_headers["Referer"] = parent_url
 
-    for attempt in range(2):
+    for attempt in range(MAX_RETRIES):
         try:
             with session.get(
                 url,
@@ -796,6 +799,10 @@ def inspect_single_page(session, page_info: dict):
                 status = resp.status_code
                 final_url = normalize_url(resp.url)
                 content_type = (resp.headers.get("Content-Type") or "").lower()
+
+                if status in RETRYABLE_HTTP_STATUS and attempt < MAX_RETRIES - 1:
+                    time.sleep(1.2 * (attempt + 1))
+                    continue
 
                 if not is_anamai_main_url(final_url):
                     final_host = (urlparse(final_url).hostname or "").lower()
@@ -1009,6 +1016,7 @@ def inspect_single_page(session, page_info: dict):
                         )
                         break
 
+            discovered_links.sort(key=lambda x: x["url"])
             return {
                 "ok": True,
                 "status": status,
@@ -1019,8 +1027,8 @@ def inspect_single_page(session, page_info: dict):
             }
 
         except Exception:
-            if attempt == 0:
-                time.sleep(1.0)
+            if attempt < MAX_RETRIES - 1:
+                time.sleep(1.2 * (attempt + 1))
                 continue
             return {
                 "ok": False,
@@ -1083,52 +1091,86 @@ def check_cloaking_and_redirect(url: str):
 
 def check_sitemap_backend(session):
     findings = []
-    target = "https://www.anamai.moph.go.th/sitemap.xml"
-    try:
-        resp = session.get(target, timeout=REQUEST_TIMEOUT, allow_redirects=True)
-        if resp.status_code == 200 and "<loc>" in resp.text.lower():
-            root_xml = ET.fromstring(resp.text[: 1024 * 1024].encode("utf-8", errors="ignore"))
-            bad_locs = []
-            for loc_el in root_xml.iter():
-                if loc_el.tag.lower().endswith("loc") and loc_el.text:
+    seed_urls = set()
+    bad_locs = []
+    root_sitemap = "https://www.anamai.moph.go.th/sitemap.xml"
+
+    def _parse_sitemap_url(sitemap_url: str, allow_index: bool = True):
+        for attempt in range(MAX_RETRIES):
+            try:
+                resp = session.get(sitemap_url, timeout=REQUEST_TIMEOUT, allow_redirects=True)
+                if resp.status_code in RETRYABLE_HTTP_STATUS and attempt < MAX_RETRIES - 1:
+                    time.sleep(1.2 * (attempt + 1))
+                    continue
+                if resp.status_code != 200 or "<loc>" not in resp.text.lower():
+                    return
+                root_xml = ET.fromstring(resp.text[: 5 * 1024 * 1024].encode("utf-8", errors="ignore"))
+                root_tag = root_xml.tag.lower()
+                child_sitemaps = []
+
+                for loc_el in root_xml.iter():
+                    if not (loc_el.tag.lower().endswith("loc") and loc_el.text):
+                        continue
                     loc_url = normalize_url(loc_el.text.strip())
-                    if not is_anamai_main_url(loc_url):
+                    if not loc_url:
+                        continue
+                    if is_anamai_main_url(loc_url):
+                        path_low = urlparse(loc_url).path.lower()
+                        if allow_index and (root_tag.endswith("sitemapindex") or path_low.endswith(".xml")):
+                            child_sitemaps.append(loc_url)
+                        elif not is_binary_asset_url(loc_url) and not path_low.endswith(".xml"):
+                            seed_urls.add(loc_url)
+                    else:
                         u_host = (urlparse(loc_url).hostname or "").lower()
                         u_strong, _ = find_gambling_terms(unquote(loc_url))
                         if has_high_risk_tld(u_host) or u_strong:
                             bad_locs.append(loc_url)
-            if bad_locs:
-                loc = {
-                    "alert_tier": "BACKEND_ONLY",
-                    "tier_label": "พบเว็บพนัน-ไม่อันตราย (มีเฉพาะหลังบ้าน/ในโค้ด)",
-                    "zone": "ไฟล์ระบบหลังบ้าน (/sitemap.xml)",
-                    "visibility": "อยู่ในไฟล์ sitemap.xml เท่านั้น คนเข้าหน้าเว็บปกติไม่เห็น",
-                    "dom_path": "sitemap.xml > url > loc",
-                    "line_no": None,
-                    "scroll_pos": "ไฟล์ระบบหลังบ้าน",
-                    "landmark": "อยู่ในไฟล์แผนผังเว็บไซต์ /sitemap.xml",
-                    "hidden_sentence": "",
-                    "raw_snippet": f"<loc>{bad_locs[0]}</loc>",
-                    "ctrl_f_hint": f'เปิด {target} แล้วกด Ctrl+F ค้นหา "{bad_locs[0][:40]}"',
-                }
-                findings.append(
-                    make_finding(
-                        category="พบลิงก์เว็บพนันแทรกในไฟล์ sitemap.xml",
-                        page_url=target,
-                        page_title="ไฟล์แผนผังเว็บไซต์ (sitemap.xml)",
-                        parent_url=TARGET_ROOT_URL,
-                        parent_title="ตรวจไฟล์หลังบ้าน",
-                        matched_detail=f"พบลิงก์ต้องสงสัย {len(bad_locs)} รายการ",
-                        action_tip="ไม่อันตรายต่อคนเปิดหน้าเว็บปกติ แจ้งฝ่ายไอทีอัปเดตไฟล์ sitemap.xml ตามรอบงาน",
-                        loc=loc,
-                        link_kind="ลิงก์ในไฟล์ sitemap.xml",
-                        target_link=bad_locs[0],
-                        dedup_signature=f"BACKEND_ONLY|sitemap|{bad_locs[0]}",
-                    )
-                )
-    except Exception:
-        pass
-    return findings
+
+                if allow_index and child_sitemaps:
+                    for child_url in sorted(set(child_sitemaps))[:MAX_SITEMAP_CHILD_FILES]:
+                        if child_url != sitemap_url:
+                            _parse_sitemap_url(child_url, allow_index=False)
+                return
+            except Exception:
+                if attempt < MAX_RETRIES - 1:
+                    time.sleep(1.2 * (attempt + 1))
+                    continue
+                return
+
+    _parse_sitemap_url(root_sitemap, allow_index=True)
+
+    if bad_locs:
+        unique_bad = sorted(set(bad_locs))
+        loc = {
+            "alert_tier": "BACKEND_ONLY",
+            "tier_label": "พบเว็บพนัน-ไม่อันตราย (มีเฉพาะหลังบ้าน/ในโค้ด)",
+            "zone": "ไฟล์ระบบหลังบ้าน (/sitemap.xml)",
+            "visibility": "อยู่ในไฟล์ sitemap.xml เท่านั้น คนเข้าหน้าเว็บปกติไม่เห็น",
+            "dom_path": "sitemap.xml > url > loc",
+            "line_no": None,
+            "scroll_pos": "ไฟล์ระบบหลังบ้าน",
+            "landmark": "อยู่ในไฟล์แผนผังเว็บไซต์ /sitemap.xml",
+            "hidden_sentence": "",
+            "raw_snippet": f"<loc>{unique_bad[0]}</loc>",
+            "ctrl_f_hint": f'เปิด {root_sitemap} แล้วกด Ctrl+F ค้นหา "{unique_bad[0][:40]}"',
+        }
+        findings.append(
+            make_finding(
+                category="พบลิงก์เว็บพนันแทรกในไฟล์ sitemap.xml",
+                page_url=root_sitemap,
+                page_title="ไฟล์แผนผังเว็บไซต์ (sitemap.xml)",
+                parent_url=TARGET_ROOT_URL,
+                parent_title="ตรวจไฟล์หลังบ้าน",
+                matched_detail=f"พบลิงก์ต้องสงสัย {len(unique_bad)} รายการ",
+                action_tip="ไม่อันตรายต่อคนเปิดหน้าเว็บปกติ แจ้งฝ่ายไอทีอัปเดตไฟล์ sitemap.xml ตามรอบงาน",
+                loc=loc,
+                link_kind="ลิงก์ในไฟล์ sitemap.xml",
+                target_link=unique_bad[0],
+                dedup_signature=f"BACKEND_ONLY|sitemap|{unique_bad[0]}",
+            )
+        )
+
+    return findings, sorted(seed_urls)
 
 
 def group_and_deduplicate_findings(raw_findings: list):
@@ -2465,36 +2507,72 @@ def main():
     logo_info = resolve_email_logo(session)
 
     print(
-        f"[ขั้นที่ 1] เริ่มสแกนเฉพาะกรมอนามัยหลัก (www.anamai.moph.go.th) ลิมิตสูงสุด {MAX_PAGES_TO_SCAN:,} หน้า ...",
+        "[ขั้นที่ 1] เริ่มสแกนเฉพาะกรมอนามัยหลัก (www.anamai.moph.go.th) แบบ Level-by-Level BFS ...",
         flush=True,
     )
     all_raw_findings = []
-    all_raw_findings.extend(check_sitemap_backend(session))
+    sitemap_findings, sitemap_seed_urls = check_sitemap_backend(session)
+    all_raw_findings.extend(sitemap_findings)
 
     root_norm = normalize_url(TARGET_ROOT_URL)
-    queue = deque(
-        [{"url": root_norm, "depth": 0, "parent_url": "", "parent_title": "หน้าแรก"}]
-    )
+    current_level = [{"url": root_norm, "depth": 0, "parent_url": "", "parent_title": "หน้าแรก"}]
     visited = {root_norm}
+
+    for s_url in sitemap_seed_urls:
+        if s_url not in visited:
+            visited.add(s_url)
+            current_level.append(
+                {
+                    "url": s_url,
+                    "depth": 0,
+                    "parent_url": root_norm,
+                    "parent_title": "sitemap.xml",
+                }
+            )
+
+    print(
+        f"  เตรียม URL ตั้งต้น {len(current_level):,} หน้า (จาก sitemap.xml {len(current_level) - 1:,} หน้า)",
+        flush=True,
+    )
+
     scanned_urls = []
+    scanned_set = set()
+    last_logged_milestone = 0
 
-    while queue and len(scanned_urls) < MAX_PAGES_TO_SCAN:
-        batch = []
-        while (
-            queue
-            and len(batch) < MAX_WORKERS
-            and (len(scanned_urls) + len(batch)) < MAX_PAGES_TO_SCAN
-        ):
-            batch.append(queue.popleft())
+    for current_depth in range(MAX_CRAWL_DEPTH + 1):
+        if not current_level or len(scanned_urls) >= MAX_PAGES_TO_SCAN:
+            break
 
-        with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
-            fut_map = {executor.submit(inspect_single_page, session, item): item for item in batch}
-            for fut in as_completed(fut_map):
-                item = fut_map[fut]
-                res = fut.result()
+        # คงหน้าแรกไว้ตัวแรกใน depth 0 แล้วเรียง URL ที่เหลือให้ลำดับคงที่ทุกรอบ
+        if current_depth == 0 and len(current_level) > 1:
+            current_level = [current_level[0]] + sorted(current_level[1:], key=lambda x: x["url"])
+        else:
+            current_level.sort(key=lambda x: x["url"])
+
+        print(
+            f"  [Depth {current_depth}] คิวระดับนี้ {len(current_level):,} หน้า (สแกนสะสมแล้ว {len(scanned_urls):,} หน้า)",
+            flush=True,
+        )
+
+        next_level_map = {}
+        idx_cursor = 0
+
+        while idx_cursor < len(current_level) and len(scanned_urls) < MAX_PAGES_TO_SCAN:
+            remaining_slots = MAX_PAGES_TO_SCAN - len(scanned_urls)
+            batch_size = min(MAX_WORKERS, remaining_slots)
+            batch = current_level[idx_cursor : idx_cursor + batch_size]
+            idx_cursor += len(batch)
+
+            with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
+                fut_list = [(item, executor.submit(inspect_single_page, session, item)) for item in batch]
+                batch_results = [(item, fut.result()) for item, fut in fut_list]
+
+            # ประมวลผลตามลำดับ batch เดิมเพื่อให้การเก็บลิงก์ชั้นถัดไปนิ่งและเหมือนกันทุกรอบ
+            for item, res in batch_results:
                 done_url = normalize_url(res.get("final_url") or item["url"])
                 visited.add(done_url)
-                if done_url not in scanned_urls:
+                if done_url not in scanned_set:
+                    scanned_set.add(done_url)
                     scanned_urls.append(done_url)
 
                 if res["findings"]:
@@ -2505,20 +2583,29 @@ def main():
                             flush=True,
                         )
 
-                for nxt in res["discovered_links"]:
-                    n_url = normalize_url(nxt["url"])
-                    if n_url not in visited and (len(visited) < MAX_PAGES_TO_SCAN * 2):
-                        visited.add(n_url)
-                        nxt["url"] = n_url
-                        queue.append(nxt)
+                if current_depth < MAX_CRAWL_DEPTH:
+                    for nxt in res["discovered_links"]:
+                        n_url = normalize_url(nxt["url"])
+                        if n_url not in visited and n_url not in next_level_map:
+                            nxt["url"] = n_url
+                            nxt["depth"] = current_depth + 1
+                            next_level_map[n_url] = nxt
 
-        if len(scanned_urls) % 250 == 0 and len(scanned_urls) > 0:
-            print(f"  ... สแกนไปแล้ว {len(scanned_urls):,} / {MAX_PAGES_TO_SCAN:,} หน้า", flush=True)
+            milestone = len(scanned_urls) // 250
+            if milestone > last_logged_milestone:
+                last_logged_milestone = milestone
+                print(f"  ... สแกนไปแล้ว {len(scanned_urls):,} หน้า", flush=True)
 
-        if POLITE_DELAY_SEC > 0:
-            time.sleep(POLITE_DELAY_SEC)
+            if POLITE_DELAY_SEC > 0:
+                time.sleep(POLITE_DELAY_SEC)
 
-    print(f"สแกนเสร็จสิ้น รวม {len(scanned_urls):,} หน้า (จากลิมิต {MAX_PAGES_TO_SCAN:,} หน้า)", flush=True)
+        next_urls_sorted = sorted(next_level_map.keys())
+        current_level = []
+        for u in next_urls_sorted:
+            visited.add(u)
+            current_level.append(next_level_map[u])
+
+    print(f"สแกนเสร็จสิ้น รวม {len(scanned_urls):,} หน้า", flush=True)
 
     cloaking_targets = scanned_urls[:MAX_CLOAKING_CHECK_PAGES]
     print(f"[ขั้นที่ 2] ตรวจการเด้งเมื่อเข้าจาก Google (มือถือ) จำนวน {len(cloaking_targets)} หน้า ...", flush=True)
@@ -2530,7 +2617,6 @@ def main():
                 all_raw_findings.extend(c_findings)
 
     grouped_findings = group_and_deduplicate_findings(all_raw_findings)
-    scanned_set = {normalize_url(u) for u in scanned_urls}
     affected_urls = {
         normalize_url(u)
         for f in grouped_findings
