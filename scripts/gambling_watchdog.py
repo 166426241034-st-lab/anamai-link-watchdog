@@ -8,14 +8,13 @@ import subprocess
 import tempfile
 import threading
 import time
-from collections import deque
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed, wait
 from datetime import datetime, timedelta, timezone
 from email.mime.image import MIMEImage
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from pathlib import Path
-from urllib.parse import quote, unquote, urljoin, urlparse
+from urllib.parse import parse_qsl, quote, unquote, urlencode, urljoin, urlparse
 import xml.etree.ElementTree as ET
 
 import requests
@@ -50,6 +49,8 @@ MAX_ISSUES_IN_EMAIL = 60
 MAX_WORKERS = 10
 POLITE_DELAY_SEC = 0.05
 REQUEST_TIMEOUT = (6, 12)
+MAX_RETRIES = 3
+RETRYABLE_HTTP_STATUS = (429, 500, 502, 503, 504)
 
 # โลโก้ (ใช้ลิงก์เดียวกันทั้งในอีเมลและการ์ดแจ้งเตือน LINE)
 CUSTOM_LOGO_URL = "https://i.postimg.cc/TYP8zfNv/i.jpg"
@@ -301,6 +302,9 @@ CAMOUFLAGE_COLOR_CSS_REGEX = re.compile(
 
 EXTERNAL_DEST_CACHE = {}
 EXTERNAL_CACHE_LOCK = threading.Lock()
+_THREAD_LOCAL = threading.local()
+_ALL_SESSIONS = []
+_SESSIONS_LOCK = threading.Lock()
 
 
 def compute_integrity_stats(total_scanned: int, affected_page_count: int):
@@ -322,6 +326,32 @@ def create_session():
     session.mount("https://", adapter)
     session.headers.update(DESKTOP_HEADERS)
     return session
+
+
+def get_thread_session():
+    if not hasattr(_THREAD_LOCAL, "session"):
+        sess = create_session()
+        _THREAD_LOCAL.session = sess
+        with _SESSIONS_LOCK:
+            _ALL_SESSIONS.append(sess)
+    return _THREAD_LOCAL.session
+
+
+def close_thread_sessions():
+    with _SESSIONS_LOCK:
+        sessions = list(_ALL_SESSIONS)
+        _ALL_SESSIONS.clear()
+    for sess in sessions:
+        try:
+            sess.close()
+        except Exception:
+            pass
+
+
+def _inspect_page_worker(page_info: dict):
+    if POLITE_DELAY_SEC > 0:
+        time.sleep(POLITE_DELAY_SEC)
+    return inspect_single_page(get_thread_session(), page_info)
 
 
 def format_thai_datetime(dt: datetime):
@@ -365,13 +395,19 @@ def normalize_url(url: str):
     parsed = urlparse(clean)
     if parsed.scheme in ("http", "https") and parsed.hostname:
         host = parsed.hostname.lower()
-        if host == "anamai.moph.go.th":
-            netloc = "www.anamai.moph.go.th"
-            if parsed.port:
-                netloc = f"{netloc}:{parsed.port}"
-            clean = parsed._replace(netloc=netloc).geturl()
-    if clean.endswith("/") and len(urlparse(clean).path) > 1:
-        clean = clean.rstrip("/")
+        netloc = parsed.netloc
+        if host in ALLOWED_MAIN_HOSTS:
+            canon_host = "www.anamai.moph.go.th"
+            netloc = f"{canon_host}:{parsed.port}" if parsed.port else canon_host
+        path = parsed.path
+        if path.endswith("/") and len(path) > 1:
+            path = path.rstrip("/")
+        query = (
+            urlencode(sorted(parse_qsl(parsed.query, keep_blank_values=True)), doseq=False)
+            if parsed.query
+            else ""
+        )
+        clean = parsed._replace(netloc=netloc, path=path, query=query).geturl()
     return clean
 
 
@@ -784,7 +820,7 @@ def inspect_single_page(session, page_info: dict):
     if parent_url:
         req_headers["Referer"] = parent_url
 
-    for attempt in range(2):
+    for attempt in range(MAX_RETRIES):
         try:
             with session.get(
                 url,
@@ -796,6 +832,10 @@ def inspect_single_page(session, page_info: dict):
                 status = resp.status_code
                 final_url = normalize_url(resp.url)
                 content_type = (resp.headers.get("Content-Type") or "").lower()
+
+                if status in RETRYABLE_HTTP_STATUS and attempt < MAX_RETRIES - 1:
+                    time.sleep(1.0 * (attempt + 1))
+                    continue
 
                 if not is_anamai_main_url(final_url):
                     final_host = (urlparse(final_url).hostname or "").lower()
@@ -816,6 +856,7 @@ def inspect_single_page(session, page_info: dict):
                         }
                         return {
                             "ok": False,
+                            "kind": "external",
                             "status": status,
                             "title": url,
                             "final_url": final_url,
@@ -838,6 +879,7 @@ def inspect_single_page(session, page_info: dict):
                         }
                     return {
                         "ok": True,
+                        "kind": "external",
                         "status": status,
                         "title": url,
                         "final_url": final_url,
@@ -847,7 +889,8 @@ def inspect_single_page(session, page_info: dict):
 
                 if status >= 400:
                     return {
-                        "ok": True,
+                        "ok": False,
+                        "kind": "http_error",
                         "status": status,
                         "title": url,
                         "final_url": final_url,
@@ -858,6 +901,7 @@ def inspect_single_page(session, page_info: dict):
                 if content_type and ("text/html" not in content_type and "xhtml" not in content_type):
                     return {
                         "ok": True,
+                        "kind": "non_html",
                         "status": status,
                         "title": url,
                         "final_url": final_url,
@@ -884,7 +928,11 @@ def inspect_single_page(session, page_info: dict):
             discovered_links = []
             seen_hrefs = set()
 
-            clickable_elements = soup.find_all("a", href=True) + soup.find_all("button") + soup.find_all("area", href=True)
+            clickable_elements = (
+                soup.find_all("a", href=True)
+                + soup.find_all("button")
+                + soup.find_all("area", href=True)
+            )
 
             for el in clickable_elements:
                 if el.name in ("a", "area"):
@@ -936,7 +984,9 @@ def inspect_single_page(session, page_info: dict):
                 resolved_dest = full_href
 
                 if not is_anamai_main_url(full_href) and not is_binary_asset_url(full_href):
-                    if is_shortener_domain(host) or (not is_safe_domain(host) and not has_high_risk_tld(host) and not a_strong):
+                    if is_shortener_domain(host) or (
+                        not is_safe_domain(host) and not has_high_risk_tld(host) and not a_strong
+                    ):
                         chk = inspect_external_destination(session, full_href)
                         resolved_dest = normalize_url(chk["final_url"])
                         if chk["is_gambling"]:
@@ -953,7 +1003,9 @@ def inspect_single_page(session, page_info: dict):
                     loc = analyze_element_visibility(el, html_text, raw_needle=raw_href)
                     reasons = []
                     if a_strong or a_ctx:
-                        reasons.append(f"คำค้นบนปุ่ม/ลิงก์: {', '.join(list(dict.fromkeys(a_strong + a_ctx))[:5])}")
+                        reasons.append(
+                            f"คำค้นบนปุ่ม/ลิงก์: {', '.join(list(dict.fromkeys(a_strong + a_ctx))[:5])}"
+                        )
                     if has_high_risk_tld(host):
                         reasons.append(f"โดเมนความเสี่ยงสูง ({host})")
                     if ext_dest_reason:
@@ -1011,6 +1063,7 @@ def inspect_single_page(session, page_info: dict):
 
             return {
                 "ok": True,
+                "kind": "html",
                 "status": status,
                 "title": page_title,
                 "final_url": final_url,
@@ -1018,12 +1071,14 @@ def inspect_single_page(session, page_info: dict):
                 "findings": findings,
             }
 
-        except Exception:
-            if attempt == 0:
-                time.sleep(1.0)
+        except Exception as exc:
+            if attempt < MAX_RETRIES - 1:
+                time.sleep(1.0 * (attempt + 1))
                 continue
             return {
                 "ok": False,
+                "kind": "error",
+                "error": f"{type(exc).__name__}: {exc}",
                 "status": "ERROR",
                 "title": url,
                 "final_url": url,
@@ -2472,53 +2527,141 @@ def main():
     all_raw_findings.extend(check_sitemap_backend(session))
 
     root_norm = normalize_url(TARGET_ROOT_URL)
-    queue = deque(
-        [{"url": root_norm, "depth": 0, "parent_url": "", "parent_title": "หน้าแรก"}]
-    )
+    current_level = [{"url": root_norm, "depth": 0, "parent_url": "", "parent_title": "หน้าแรก"}]
     visited = {root_norm}
     scanned_urls = []
+    scanned_set = set()
+    stats = {
+        "ok_html": 0,
+        "http_4xx": 0,
+        "http_5xx_429": 0,
+        "error": 0,
+        "non_html": 0,
+        "external": 0,
+        "dup_final_url": 0,
+    }
+    logged_errors = 0
+    last_milestone = 0
 
-    while queue and len(scanned_urls) < MAX_PAGES_TO_SCAN:
-        batch = []
-        while (
-            queue
-            and len(batch) < MAX_WORKERS
-            and (len(scanned_urls) + len(batch)) < MAX_PAGES_TO_SCAN
-        ):
-            batch.append(queue.popleft())
-
+    try:
         with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
-            fut_map = {executor.submit(inspect_single_page, session, item): item for item in batch}
-            for fut in as_completed(fut_map):
-                item = fut_map[fut]
-                res = fut.result()
-                done_url = normalize_url(res.get("final_url") or item["url"])
-                visited.add(done_url)
-                if done_url not in scanned_urls:
-                    scanned_urls.append(done_url)
+            for current_depth in range(MAX_CRAWL_DEPTH + 1):
+                if not current_level or len(scanned_urls) >= MAX_PAGES_TO_SCAN:
+                    break
 
-                if res["findings"]:
-                    all_raw_findings.extend(res["findings"])
-                    for f in res["findings"]:
-                        print(
-                            f"  [!] [{f['alert_tier']}] ปลายทาง: {f.get('target_link')} | พิกัด: {f.get('landmark')}",
-                            flush=True,
-                        )
+                current_level.sort(key=lambda x: x["url"])
+                print(
+                    f"  [Depth {current_depth}] คิว {len(current_level):,} หน้า (สะสมแล้ว {len(scanned_urls):,} หน้า)",
+                    flush=True,
+                )
 
-                for nxt in res["discovered_links"]:
-                    n_url = normalize_url(nxt["url"])
-                    if n_url not in visited and (len(visited) < MAX_PAGES_TO_SCAN * 2):
-                        visited.add(n_url)
-                        nxt["url"] = n_url
-                        queue.append(nxt)
+                level_iter = iter(current_level)
+                in_flight = {}
+                level_results = []
 
-        if len(scanned_urls) % 250 == 0 and len(scanned_urls) > 0:
-            print(f"  ... สแกนไปแล้ว {len(scanned_urls):,} / {MAX_PAGES_TO_SCAN:,} หน้า", flush=True)
+                def _submit_next():
+                    try:
+                        item = next(level_iter)
+                    except StopIteration:
+                        return False
+                    fut = executor.submit(_inspect_page_worker, item)
+                    in_flight[fut] = item
+                    return True
 
-        if POLITE_DELAY_SEC > 0:
-            time.sleep(POLITE_DELAY_SEC)
+                remaining = MAX_PAGES_TO_SCAN - len(scanned_urls)
+                for _ in range(min(MAX_WORKERS, remaining)):
+                    if not _submit_next():
+                        break
 
-    print(f"สแกนเสร็จสิ้น รวม {len(scanned_urls):,} หน้า (จากลิมิต {MAX_PAGES_TO_SCAN:,} หน้า)", flush=True)
+                while in_flight:
+                    done_futs, _ = wait(list(in_flight.keys()), return_when=FIRST_COMPLETED)
+                    for fut in done_futs:
+                        item = in_flight.pop(fut)
+                        res = fut.result()
+                        level_results.append((item, res))
+
+                        done_url = normalize_url(res.get("final_url") or item["url"])
+                        visited.add(done_url)
+                        if done_url not in scanned_set:
+                            scanned_set.add(done_url)
+                            scanned_urls.append(done_url)
+                        else:
+                            stats["dup_final_url"] += 1
+
+                        st = res.get("status")
+                        kind = res.get("kind")
+                        if kind == "external":
+                            stats["external"] += 1
+                        elif kind == "non_html":
+                            stats["non_html"] += 1
+                        elif st == "ERROR":
+                            stats["error"] += 1
+                            if logged_errors < 20:
+                                logged_errors += 1
+                                print(f"  [ERR] {item['url']} -> {res.get('error', '')}", flush=True)
+                        elif isinstance(st, int) and (st == 429 or st >= 500):
+                            stats["http_5xx_429"] += 1
+                            if logged_errors < 20:
+                                logged_errors += 1
+                                print(f"  [HTTP {st}] {item['url']}", flush=True)
+                        elif isinstance(st, int) and st >= 400:
+                            stats["http_4xx"] += 1
+                        else:
+                            stats["ok_html"] += 1
+
+                        if res["findings"]:
+                            all_raw_findings.extend(res["findings"])
+                            for f in res["findings"]:
+                                print(
+                                    f"  [!] [{f['alert_tier']}] ปลายทาง: {f.get('target_link')} | พิกัด: {f.get('landmark')}",
+                                    flush=True,
+                                )
+
+                        milestone = len(scanned_urls) // 250
+                        if milestone > last_milestone:
+                            last_milestone = milestone
+                            print(
+                                f"  ... สแกนไปแล้ว {len(scanned_urls):,} / {MAX_PAGES_TO_SCAN:,} หน้า",
+                                flush=True,
+                            )
+
+                    while (
+                        len(in_flight) < MAX_WORKERS
+                        and (len(scanned_urls) + len(in_flight)) < MAX_PAGES_TO_SCAN
+                    ):
+                        if not _submit_next():
+                            break
+
+                # รอจบทั้ง depth แล้วเรียง URL ต้นทางก่อนสร้างคิวชั้นถัดไป เพื่อไม่ให้เธรดแซงกัน
+                next_level_map = {}
+                if current_depth < MAX_CRAWL_DEPTH and len(scanned_urls) < MAX_PAGES_TO_SCAN:
+                    level_results.sort(key=lambda pair: pair[0]["url"])
+                    for _, res in level_results:
+                        for nxt in res["discovered_links"]:
+                            n_url = normalize_url(nxt["url"])
+                            if n_url not in visited and n_url not in next_level_map:
+                                nxt["url"] = n_url
+                                nxt["depth"] = current_depth + 1
+                                next_level_map[n_url] = nxt
+
+                current_level = [next_level_map[u] for u in sorted(next_level_map.keys())]
+                for item in current_level:
+                    visited.add(item["url"])
+    finally:
+        close_thread_sessions()
+
+    stop_reason = (
+        "ชนเพดาน MAX_PAGES_TO_SCAN"
+        if len(scanned_urls) >= MAX_PAGES_TO_SCAN
+        else "สแกนครบทุกหน้าใน depth 0..6 แล้ว"
+    )
+    print(
+        f"สแกนเสร็จสิ้น รวม {len(scanned_urls):,} หน้า ({stop_reason}) | "
+        f"html={stats['ok_html']}, non_html={stats['non_html']}, external={stats['external']}, "
+        f"4xx={stats['http_4xx']}, 5xx/429={stats['http_5xx_429']}, error={stats['error']}, "
+        f"dup_final={stats['dup_final_url']}",
+        flush=True,
+    )
 
     cloaking_targets = scanned_urls[:MAX_CLOAKING_CHECK_PAGES]
     print(f"[ขั้นที่ 2] ตรวจการเด้งเมื่อเข้าจาก Google (มือถือ) จำนวน {len(cloaking_targets)} หน้า ...", flush=True)
@@ -2530,7 +2673,6 @@ def main():
                 all_raw_findings.extend(c_findings)
 
     grouped_findings = group_and_deduplicate_findings(all_raw_findings)
-    scanned_set = {normalize_url(u) for u in scanned_urls}
     affected_urls = {
         normalize_url(u)
         for f in grouped_findings
