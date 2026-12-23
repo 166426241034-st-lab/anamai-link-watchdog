@@ -46,6 +46,13 @@ MAX_PAGES_TO_SCAN = 3000
 MAX_CLOAKING_CHECK_PAGES = 25
 MAX_ISSUES_IN_EMAIL = 60
 
+# ล็อกจำนวนหน้าให้คงที่ทุกรอบด้วยฐานรายการ URL (urls_baseline.txt)
+USE_FIXED_BASELINE = True
+BASELINE_FILENAME = "urls_baseline.txt"
+# ตั้ง True (หรือ env REFRESH_BASELINE=1) เพื่อเก็บฐาน URL ใหม่ 1 รอบ แล้วปรับกลับเป็น False
+REFRESH_BASELINE = os.environ.get("REFRESH_BASELINE", "").strip().lower() in ("1", "true", "yes")
+SYNC_BASELINE_WITH_GITHUB_BRANCH = True
+
 MAX_WORKERS = 10
 POLITE_DELAY_SEC = 0.05
 REQUEST_TIMEOUT = (6, 12)
@@ -414,6 +421,101 @@ def normalize_url(url: str):
 def is_binary_asset_url(url: str):
     path_lower = urlparse(url).path.lower()
     return any(path_lower.endswith(ext) for ext in BINARY_SKIP_EXTENSIONS)
+
+
+# ================== จัดการฐานรายการหน้าคงที่ ==================
+def _parse_baseline_text(raw_text: str):
+    seen = set()
+    urls = []
+    for line in (raw_text or "").splitlines():
+        s = line.strip()
+        if not s or s.startswith("#"):
+            continue
+        norm = normalize_url(s)
+        if is_anamai_main_url(norm) and norm not in seen:
+            seen.add(norm)
+            urls.append(norm)
+    return urls
+
+
+def load_baseline_from_local(filename: str = BASELINE_FILENAME):
+    script_dir = Path(__file__).resolve().parent
+    repo_root = script_dir.parent
+    for root in (script_dir, repo_root, Path.cwd()):
+        p = root / filename
+        if p.is_file():
+            try:
+                urls = _parse_baseline_text(p.read_text(encoding="utf-8", errors="ignore"))
+                if urls:
+                    return urls, str(p)
+            except Exception:
+                pass
+    return [], ""
+
+
+def save_baseline_to_local(urls: list, filename: str = BASELINE_FILENAME):
+    target_path = Path(__file__).resolve().parent / filename
+    try:
+        target_path.write_text("\n".join(urls) + "\n", encoding="utf-8")
+        return str(target_path)
+    except Exception as exc:
+        print(f"คำเตือน: บันทึกไฟล์ {filename} ในเครื่องไม่สำเร็จ ({type(exc).__name__})", flush=True)
+        return ""
+
+
+def load_baseline_from_github_branch(
+    filename: str = BASELINE_FILENAME,
+    branch: str = GITHUB_ASSETS_BRANCH,
+):
+    if not SYNC_BASELINE_WITH_GITHUB_BRANCH:
+        return "disabled", []
+    token = (os.environ.get("GITHUB_TOKEN") or "").strip()
+    repo = (os.environ.get("GITHUB_REPOSITORY") or "").strip()
+    if not token or not repo:
+        return "disabled", []
+
+    remote_url = f"https://x-access-token:{token}@github.com/{repo}.git"
+    try:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            work_dir = os.path.join(tmpdir, "assets_repo")
+            clone_res = subprocess.run(
+                [
+                    "git",
+                    "clone",
+                    "--depth",
+                    "1",
+                    "--branch",
+                    branch,
+                    "--single-branch",
+                    remote_url,
+                    work_dir,
+                ],
+                capture_output=True,
+                text=True,
+            )
+            if clone_res.returncode != 0:
+                stderr_low = (clone_res.stderr or "").lower()
+                if "not found" in stderr_low or "did not match" in stderr_low:
+                    return "missing", []
+                print(
+                    f"คำเตือน: ดึงฐานรายการจาก branch '{branch}' ไม่สำเร็จ (จะสแกนสดรอบนี้โดยไม่เขียนทับฐานเดิม)",
+                    flush=True,
+                )
+                return "error", []
+
+            p = Path(work_dir, filename)
+            if not p.is_file():
+                return "missing", []
+            urls = _parse_baseline_text(p.read_text(encoding="utf-8", errors="ignore"))
+            if not urls:
+                return "missing", []
+            return "loaded", urls
+    except Exception as exc:
+        print(
+            f"คำเตือน: อ่านฐานรายการจาก branch '{branch}' ผิดพลาด ({type(exc).__name__})",
+            flush=True,
+        )
+        return "error", []
 
 
 def find_gambling_terms(text: str):
@@ -1659,9 +1761,15 @@ def publish_assets_to_github_branch(assets_dict: dict, branch: str = GITHUB_ASSE
             for filename, payload in assets_dict.items()
             if payload
         }
+        if BASELINE_FILENAME in urls:
+            print(f"บันทึกฐานรายการ '{BASELINE_FILENAME}' ขึ้น branch '{branch}' สำเร็จ", flush=True)
         time.sleep(1.5)
         return urls
-    except Exception:
+    except Exception as exc:
+        print(
+            f"คำเตือน: อัปโหลดไฟล์ไปยัง branch '{branch}' ไม่สำเร็จ ({type(exc).__name__})",
+            flush=True,
+        )
         return {}
 
 
@@ -2519,16 +2627,43 @@ def main():
     session = create_session()
     logo_info = resolve_email_logo(session)
 
-    print(
-        f"[ขั้นที่ 1] เริ่มสแกนเฉพาะกรมอนามัยหลัก (www.anamai.moph.go.th) ลิมิตสูงสุด {MAX_PAGES_TO_SCAN:,} หน้า ...",
-        flush=True,
-    )
+    baseline_urls = []
+    baseline_source = ""
+    use_baseline_now = False
+    need_save_baseline = False
+
+    if USE_FIXED_BASELINE:
+        if REFRESH_BASELINE:
+            print(
+                f"[โหมดฐานคงที่] เปิด REFRESH_BASELINE=True — จะสแกนสดรอบนี้เพื่อสร้างไฟล์ '{BASELINE_FILENAME}' ชุดใหม่",
+                flush=True,
+            )
+            need_save_baseline = True
+        else:
+            local_urls, local_path = load_baseline_from_local(BASELINE_FILENAME)
+            if local_urls:
+                baseline_urls = local_urls
+                baseline_source = f"ไฟล์ในเครื่อง ({local_path})"
+                use_baseline_now = True
+            else:
+                gh_status, gh_urls = load_baseline_from_github_branch(
+                    BASELINE_FILENAME, GITHUB_ASSETS_BRANCH
+                )
+                if gh_status == "loaded" and gh_urls:
+                    baseline_urls = gh_urls
+                    baseline_source = f"GitHub branch '{GITHUB_ASSETS_BRANCH}/{BASELINE_FILENAME}'"
+                    use_baseline_now = True
+                elif gh_status in ("missing", "disabled"):
+                    print(
+                        f"[โหมดฐานคงที่] ยังไม่พบ '{BASELINE_FILENAME}' — จะสแกนสดรอบนี้แล้วบันทึกเป็นฐานถาวร",
+                        flush=True,
+                    )
+                    need_save_baseline = True
+
     all_raw_findings = []
     all_raw_findings.extend(check_sitemap_backend(session))
 
-    root_norm = normalize_url(TARGET_ROOT_URL)
-    current_level = [{"url": root_norm, "depth": 0, "parent_url": "", "parent_title": "หน้าแรก"}]
-    visited = {root_norm}
+    affected_urls_direct = set()
     scanned_urls = []
     scanned_set = set()
     stats = {
@@ -2545,32 +2680,35 @@ def main():
 
     try:
         with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
-            for current_depth in range(MAX_CRAWL_DEPTH + 1):
-                if not current_level or len(scanned_urls) >= MAX_PAGES_TO_SCAN:
-                    break
-
-                current_level.sort(key=lambda x: x["url"])
+            if use_baseline_now:
                 print(
-                    f"  [Depth {current_depth}] คิว {len(current_level):,} หน้า (สะสมแล้ว {len(scanned_urls):,} หน้า)",
+                    f"[ขั้นที่ 1] สแกนตามฐานรายการคงที่ ({baseline_source}) รวม {len(baseline_urls):,} หน้า ...",
                     flush=True,
                 )
-
-                level_iter = iter(current_level)
+                baseline_items = [
+                    {
+                        "url": u,
+                        "depth": MAX_CRAWL_DEPTH,
+                        "parent_url": "",
+                        "parent_title": "ฐานรายการคงที่",
+                    }
+                    for u in baseline_urls
+                ]
+                item_iter = iter(baseline_items)
                 in_flight = {}
-                level_results = []
+                completed_count = 0
 
-                def _submit_next():
+                def _submit_baseline():
                     try:
-                        item = next(level_iter)
+                        item = next(item_iter)
                     except StopIteration:
                         return False
                     fut = executor.submit(_inspect_page_worker, item)
                     in_flight[fut] = item
                     return True
 
-                remaining = MAX_PAGES_TO_SCAN - len(scanned_urls)
-                for _ in range(min(MAX_WORKERS, remaining)):
-                    if not _submit_next():
+                for _ in range(min(MAX_WORKERS, len(baseline_items))):
+                    if not _submit_baseline():
                         break
 
                 while in_flight:
@@ -2578,14 +2716,10 @@ def main():
                     for fut in done_futs:
                         item = in_flight.pop(fut)
                         res = fut.result()
-                        level_results.append((item, res))
+                        completed_count += 1
 
                         done_url = normalize_url(res.get("final_url") or item["url"])
-                        visited.add(done_url)
-                        if done_url not in scanned_set:
-                            scanned_set.add(done_url)
-                            scanned_urls.append(done_url)
-                        else:
+                        if done_url != item["url"]:
                             stats["dup_final_url"] += 1
 
                         st = res.get("status")
@@ -2610,6 +2744,7 @@ def main():
                             stats["ok_html"] += 1
 
                         if res["findings"]:
+                            affected_urls_direct.add(item["url"])
                             all_raw_findings.extend(res["findings"])
                             for f in res["findings"]:
                                 print(
@@ -2617,51 +2752,165 @@ def main():
                                     flush=True,
                                 )
 
-                        milestone = len(scanned_urls) // 250
+                        milestone = completed_count // 250
                         if milestone > last_milestone:
                             last_milestone = milestone
                             print(
-                                f"  ... สแกนไปแล้ว {len(scanned_urls):,} / {MAX_PAGES_TO_SCAN:,} หน้า",
+                                f"  ... สแกนไปแล้ว {completed_count:,} / {len(baseline_items):,} หน้า",
                                 flush=True,
                             )
 
-                    while (
-                        len(in_flight) < MAX_WORKERS
-                        and (len(scanned_urls) + len(in_flight)) < MAX_PAGES_TO_SCAN
-                    ):
+                    while len(in_flight) < MAX_WORKERS:
+                        if not _submit_baseline():
+                            break
+
+                scanned_urls = list(baseline_urls)
+                scanned_set = set(scanned_urls)
+            else:
+                print(
+                    f"[ขั้นที่ 1] เริ่มสแกนเฉพาะกรมอนามัยหลัก (www.anamai.moph.go.th) ลิมิตสูงสุด {MAX_PAGES_TO_SCAN:,} หน้า ...",
+                    flush=True,
+                )
+                root_norm = normalize_url(TARGET_ROOT_URL)
+                current_level = [
+                    {"url": root_norm, "depth": 0, "parent_url": "", "parent_title": "หน้าแรก"}
+                ]
+                visited = {root_norm}
+
+                for current_depth in range(MAX_CRAWL_DEPTH + 1):
+                    if not current_level or len(scanned_urls) >= MAX_PAGES_TO_SCAN:
+                        break
+
+                    current_level.sort(key=lambda x: x["url"])
+                    print(
+                        f"  [Depth {current_depth}] คิว {len(current_level):,} หน้า (สะสมแล้ว {len(scanned_urls):,} หน้า)",
+                        flush=True,
+                    )
+
+                    level_iter = iter(current_level)
+                    in_flight = {}
+                    level_results = []
+
+                    def _submit_next():
+                        try:
+                            item = next(level_iter)
+                        except StopIteration:
+                            return False
+                        fut = executor.submit(_inspect_page_worker, item)
+                        in_flight[fut] = item
+                        return True
+
+                    remaining = MAX_PAGES_TO_SCAN - len(scanned_urls)
+                    for _ in range(min(MAX_WORKERS, remaining)):
                         if not _submit_next():
                             break
 
-                # รอจบทั้ง depth แล้วเรียง URL ต้นทางก่อนสร้างคิวชั้นถัดไป เพื่อไม่ให้เธรดแซงกัน
-                next_level_map = {}
-                if current_depth < MAX_CRAWL_DEPTH and len(scanned_urls) < MAX_PAGES_TO_SCAN:
-                    level_results.sort(key=lambda pair: pair[0]["url"])
-                    for _, res in level_results:
-                        for nxt in res["discovered_links"]:
-                            n_url = normalize_url(nxt["url"])
-                            if n_url not in visited and n_url not in next_level_map:
-                                nxt["url"] = n_url
-                                nxt["depth"] = current_depth + 1
-                                next_level_map[n_url] = nxt
+                    while in_flight:
+                        done_futs, _ = wait(list(in_flight.keys()), return_when=FIRST_COMPLETED)
+                        for fut in done_futs:
+                            item = in_flight.pop(fut)
+                            res = fut.result()
+                            level_results.append((item, res))
 
-                current_level = [next_level_map[u] for u in sorted(next_level_map.keys())]
-                for item in current_level:
-                    visited.add(item["url"])
+                            done_url = normalize_url(res.get("final_url") or item["url"])
+                            visited.add(done_url)
+                            if done_url not in scanned_set:
+                                scanned_set.add(done_url)
+                                scanned_urls.append(done_url)
+                            else:
+                                stats["dup_final_url"] += 1
+
+                            st = res.get("status")
+                            kind = res.get("kind")
+                            if kind == "external":
+                                stats["external"] += 1
+                            elif kind == "non_html":
+                                stats["non_html"] += 1
+                            elif st == "ERROR":
+                                stats["error"] += 1
+                                if logged_errors < 20:
+                                    logged_errors += 1
+                                    print(f"  [ERR] {item['url']} -> {res.get('error', '')}", flush=True)
+                            elif isinstance(st, int) and (st == 429 or st >= 500):
+                                stats["http_5xx_429"] += 1
+                                if logged_errors < 20:
+                                    logged_errors += 1
+                                    print(f"  [HTTP {st}] {item['url']}", flush=True)
+                            elif isinstance(st, int) and st >= 400:
+                                stats["http_4xx"] += 1
+                            else:
+                                stats["ok_html"] += 1
+
+                            if res["findings"]:
+                                affected_urls_direct.add(done_url)
+                                all_raw_findings.extend(res["findings"])
+                                for f in res["findings"]:
+                                    print(
+                                        f"  [!] [{f['alert_tier']}] ปลายทาง: {f.get('target_link')} | พิกัด: {f.get('landmark')}",
+                                        flush=True,
+                                    )
+
+                            milestone = len(scanned_urls) // 250
+                            if milestone > last_milestone:
+                                last_milestone = milestone
+                                print(
+                                    f"  ... สแกนไปแล้ว {len(scanned_urls):,} / {MAX_PAGES_TO_SCAN:,} หน้า",
+                                    flush=True,
+                                )
+
+                        while (
+                            len(in_flight) < MAX_WORKERS
+                            and (len(scanned_urls) + len(in_flight)) < MAX_PAGES_TO_SCAN
+                        ):
+                            if not _submit_next():
+                                break
+
+                    next_level_map = {}
+                    if current_depth < MAX_CRAWL_DEPTH and len(scanned_urls) < MAX_PAGES_TO_SCAN:
+                        level_results.sort(key=lambda pair: pair[0]["url"])
+                        for _, res in level_results:
+                            for nxt in res["discovered_links"]:
+                                n_url = normalize_url(nxt["url"])
+                                if n_url not in visited and n_url not in next_level_map:
+                                    nxt["url"] = n_url
+                                    nxt["depth"] = current_depth + 1
+                                    next_level_map[n_url] = nxt
+
+                    current_level = [next_level_map[u] for u in sorted(next_level_map.keys())]
+                    for item in current_level:
+                        visited.add(item["url"])
     finally:
         close_thread_sessions()
 
-    stop_reason = (
-        "ชนเพดาน MAX_PAGES_TO_SCAN"
-        if len(scanned_urls) >= MAX_PAGES_TO_SCAN
-        else "สแกนครบทุกหน้าใน depth 0..6 แล้ว"
-    )
-    print(
-        f"สแกนเสร็จสิ้น รวม {len(scanned_urls):,} หน้า ({stop_reason}) | "
-        f"html={stats['ok_html']}, non_html={stats['non_html']}, external={stats['external']}, "
-        f"4xx={stats['http_4xx']}, 5xx/429={stats['http_5xx_429']}, error={stats['error']}, "
-        f"dup_final={stats['dup_final_url']}",
-        flush=True,
-    )
+    if use_baseline_now:
+        print(
+            f"สแกนเสร็จสิ้น รวม {len(scanned_urls):,} หน้า (โหมดฐานคงที่) | "
+            f"html={stats['ok_html']}, non_html={stats['non_html']}, external={stats['external']}, "
+            f"4xx={stats['http_4xx']}, 5xx/429={stats['http_5xx_429']}, error={stats['error']}, "
+            f"redirect={stats['dup_final_url']}",
+            flush=True,
+        )
+    else:
+        stop_reason = (
+            "ชนเพดาน MAX_PAGES_TO_SCAN"
+            if len(scanned_urls) >= MAX_PAGES_TO_SCAN
+            else "สแกนครบทุกหน้าใน depth 0..6 แล้ว"
+        )
+        print(
+            f"สแกนเสร็จสิ้น รวม {len(scanned_urls):,} หน้า ({stop_reason}) | "
+            f"html={stats['ok_html']}, non_html={stats['non_html']}, external={stats['external']}, "
+            f"4xx={stats['http_4xx']}, 5xx/429={stats['http_5xx_429']}, error={stats['error']}, "
+            f"dup_final={stats['dup_final_url']}",
+            flush=True,
+        )
+
+    baseline_bytes = None
+    if need_save_baseline and scanned_urls:
+        saved_local = save_baseline_to_local(scanned_urls, BASELINE_FILENAME)
+        if saved_local:
+            print(f"บันทึกฐานรายการคงที่ {len(scanned_urls):,} หน้า ไว้ที่: {saved_local}", flush=True)
+        if SYNC_BASELINE_WITH_GITHUB_BRANCH:
+            baseline_bytes = ("\n".join(scanned_urls) + "\n").encode("utf-8")
 
     cloaking_targets = scanned_urls[:MAX_CLOAKING_CHECK_PAGES]
     print(f"[ขั้นที่ 2] ตรวจการเด้งเมื่อเข้าจาก Google (มือถือ) จำนวน {len(cloaking_targets)} หน้า ...", flush=True)
@@ -2670,10 +2919,12 @@ def main():
         for fut in as_completed(fut_cloak):
             c_findings = fut.result()
             if c_findings:
+                for f in c_findings:
+                    affected_urls_direct.add(normalize_url(f["page_url"]))
                 all_raw_findings.extend(c_findings)
 
     grouped_findings = group_and_deduplicate_findings(all_raw_findings)
-    affected_urls = {
+    affected_urls = set(affected_urls_direct) | {
         normalize_url(u)
         for f in grouped_findings
         for u in ([f["page_url"]] + (f.get("all_pages") or f.get("sample_pages", [])))
@@ -2687,7 +2938,13 @@ def main():
     should_send_email = (not SEND_EMAIL_ONLY_WHEN_FOUND) or (total_alerts > 0)
     should_send_line = (not SEND_LINE_ONLY_WHEN_FOUND) or (total_alerts > 0)
 
+    assets_to_publish = {}
+    if baseline_bytes:
+        assets_to_publish[BASELINE_FILENAME] = baseline_bytes
+
     if not should_send_email and not should_send_line:
+        if assets_to_publish:
+            publish_assets_to_github_branch(assets_to_publish)
         print("ไม่พบปุ่มกดหรือลิงก์ที่ปลายทางเชื่อมไปเว็บพนัน (ไม่ส่งอีเมลและไม่ส่ง LINE)", flush=True)
         return
 
@@ -2696,17 +2953,15 @@ def main():
 
     clean_pages, clean_pct = compute_integrity_stats(len(scanned_urls), len(affected_urls))
 
-    assets_to_publish = {}
-    if should_send_email or should_send_line:
-        hud_bytes = generate_security_hud_gif(
-            clean_pct=clean_pct,
-            critical_count=crit_count,
-            backend_count=back_count,
-            clean_pages=clean_pages,
-            total_scanned=len(scanned_urls),
-        )
-        if hud_bytes:
-            assets_to_publish["security_hud.gif"] = hud_bytes
+    hud_bytes = generate_security_hud_gif(
+        clean_pct=clean_pct,
+        critical_count=crit_count,
+        backend_count=back_count,
+        clean_pages=clean_pages,
+        total_scanned=len(scanned_urls),
+    )
+    if hud_bytes:
+        assets_to_publish["security_hud.gif"] = hud_bytes
 
     logo_filename = logo_info.get("filename", "")
     if logo_info.get("mode") == "bytes" and logo_info.get("bytes") and logo_filename:
@@ -2740,6 +2995,7 @@ def main():
             fname: payload
             for fname, payload in assets_to_publish.items()
             if fname not in hosted_urls
+            and fname.lower().endswith((".png", ".jpg", ".jpeg", ".gif", ".webp"))
         }
 
         if crit_count > 0:
